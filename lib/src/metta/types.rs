@@ -1006,6 +1006,9 @@ fn free_type_variables(typ: &Atom) -> Vec<VariableAtom> {
 }
 
 fn instantiate_context_type(typ: &Atom, bindings: &Bindings) -> Atom {
+    if bindings.is_empty() {
+        return typ.clone();
+    }
     if !contains_binder(typ) {
         return apply_bindings_to_atom_move(typ.clone(), bindings);
     }
@@ -1017,15 +1020,9 @@ fn instantiate_context_type(typ: &Atom, bindings: &Bindings) -> Atom {
     replace_variables(typ, &values)
 }
 
-fn match_context_types(space: &DynSpace, left: &Atom, right: &Atom, bindings: &Bindings) -> Vec<Bindings> {
-    let left = instantiate_context_type(left, bindings);
-    let right = instantiate_context_type(right, bindings);
-    match_types_conv(space, &left, &right, bindings)
-}
-
 fn merge_type_contexts(space: &DynSpace, left: Bindings, right: &Bindings) -> BindingsSet {
     left.merge_with(right, |current, left, right|
-        match_context_types(space, left, right, current).into_iter().collect())
+        match_types_conv(space, left, right, current).into_iter().collect())
 }
 
 /// The types an equation's side gives its variables, each as a binding of
@@ -1077,7 +1074,7 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
             let Ok(body_context) = bind_types(body_variable_types.clone()) else { continue };
             let actual = held.hold(body_type.as_atom());
             let contexts: Vec<Bindings> = merge_type_contexts(space, fixed.clone(), &body_context).into_iter().collect();
-            if contexts.iter().any(|bindings| !match_context_types(space, &actual, &expected, bindings).is_empty()) {
+            if contexts.iter().any(|bindings| !match_types_conv(space, &actual, &expected, bindings).is_empty()) {
                 checked = true;
                 break;
             }
@@ -1086,7 +1083,7 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
             let conflict = if contexts.is_empty() {
                 body_variable_types.iter().find_map(|(var, in_body)| variable_types.iter()
                     .find(|(pattern_var, _)| pattern_var == var)
-                    .filter(|(_, in_pattern)| match_context_types(space, &held.hold(in_pattern),
+                    .filter(|(_, in_pattern)| match_types_conv(space, &held.hold(in_pattern),
                         &held.hold(in_body), &Bindings::new()).is_empty())
                     .map(|(_, in_pattern)| (in_pattern.clone(), in_body.clone())))
             } else { None };
@@ -1143,7 +1140,7 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
         for pattern_type in pattern_types.iter().filter(|typ| typ.is_valid()) {
             let bound: Vec<Bindings> = merge_type_contexts(space, value_type.variables().clone(),
                 pattern_type.variables()).into_iter()
-                .flat_map(|b| match_context_types(space, pattern_type.as_atom(), value_type.as_atom(), &b))
+                .flat_map(|b| match_types_conv(space, pattern_type.as_atom(), value_type.as_atom(), &b))
                 .collect();
             if bound.is_empty() {
                 mismatch.get_or_insert_with(|| (1, pattern_type.as_atom().clone(), value_type.as_atom().clone()));
@@ -1158,7 +1155,7 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
                             let from_value = apply_bindings_to_atom_move(Atom::Variable(type_var.clone()), &b);
                             let in_body = apply_bindings_to_atom_move(Atom::Variable(type_var.clone()), body_type.variables());
                             let conflict = from_value != Atom::Variable(type_var.clone()) && in_body != Atom::Variable(type_var.clone())
-                                && match_context_types(space, &from_value, &in_body, &b).is_empty();
+                                && match_types_conv(space, &from_value, &in_body, &b).is_empty();
                             if conflict { Some((3, from_value, in_body)) } else { None }
                         });
                     }
@@ -1430,20 +1427,22 @@ impl Drop for ConversionScope {
     fn drop(&mut self) { CONVERTING.with(|converting| converting.set(false)); }
 }
 
-/// Matches two types up to evaluation: the conversion rule. Types which unify
-/// as written match as before. Otherwise both are brought to normal form in
-/// `space` under `bindings` and matched again, so `(Vec $t (+ 1 1))` matches `(Vec $t 2)` and `(F True)` matches `Nat`
-/// when `(= (F True) Nat)`. The type checks made while normalizing compare
-/// types as written, so conversion does not recurse. Each result already
-/// contains `bindings`.
+/// Matches two types up to evaluation: the conversion rule. `bindings` are
+/// applied to the types' free variables only, so a dependent arrow keeps its
+/// binders even when the application bound them. Types which unify then
+/// match as before. Otherwise both are brought to normal form in `space` and
+/// matched again, so `(Vec $t (+ 1 1))` matches `(Vec $t 2)` and `(F True)`
+/// matches `Nat` when `(= (F True) Nat)`. The type checks made while
+/// normalizing compare types as written, so conversion does not recurse.
+/// Each result already contains `bindings`.
 pub fn match_types_conv(space: &DynSpace, left: &Atom, right: &Atom, bindings: &Bindings) -> Vec<Bindings> {
-    let matched: Vec<Bindings> = match_reducted_types(left, right)
+    let left = instantiate_context_type(left, bindings);
+    let right = instantiate_context_type(right, bindings);
+    let matched: Vec<Bindings> = match_reducted_types(&left, &right)
         .flat_map(|b| b.merge(bindings)).filter(|b| !b.has_loops()).collect();
     if !matched.is_empty() || CONVERTING.with(Cell::get) {
         return matched;
     }
-    let left = apply_bindings_to_atom_move(left.clone(), bindings);
-    let right = apply_bindings_to_atom_move(right.clone(), bindings);
     if !is_reducible_type(&left) && !is_reducible_type(&right) {
         return matched;
     }
@@ -2387,6 +2386,23 @@ mod tests {
         let [_, _, in_pattern, in_body] = TryInto::<&ExpressionAtom>::try_into(reason).unwrap().children() else { panic!() };
         assert!(matches!(in_pattern, Atom::Variable(_)));
         assert_eq!(in_body, &sym!("Nat"));
+    }
+
+    #[test]
+    fn a_head_typed_by_a_dependent_alias_applies_and_runs() {
+        let metta = Metta::new(Some(EnvBuilder::test_env()));
+        let result = metta.run(SExprParser::new("
+            !(pragma! type-check auto)
+            (: Nat Type) (: Z Nat)
+            (: Equal (-> Nat Nat Type))
+            (: Refl (-> (: $x Nat) (Equal $x $x)))
+            (= (DepEndo $t) (-> (: $x $t) (Equal $x $x)))
+            (: dep-refl (DepEndo Nat))
+            (= (dep-refl $x) (Refl $x))
+            !(get-type (dep-refl Z))
+            !(dep-refl Z)
+        "));
+        assert_eq!(result, Ok(vec![vec![Atom::expr([])], vec![expr!("Equal" "Z" "Z")], vec![expr!("Refl" "Z")]]));
     }
 
     #[test]
