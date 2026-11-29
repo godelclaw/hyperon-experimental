@@ -729,42 +729,18 @@ impl Bindings {
                 }
             }).collect();
 
+        let removed = self.removal_replacements(&to_remove);
         atom.iter_mut().for_each(|atom| match atom {
-            Atom::Variable(var) => {
-                if to_remove.contains(&var) {
-                    match self.resolve(var) {
-                        Some(mut value) => {
-                            value.iter_mut().for_each(|atom| match atom {
-                                Atom::Variable(var) if to_remove.contains(&var) => {
-                                    self.rename_var(var, &to_remove).map(|var| {
-                                        *atom = var;
-                                    });
-                                },
-                                _ => {},
-                            });
-                            *atom = value;
-                        },
-                        None => {},
-                    }
+            Atom::Variable(var) if to_remove.contains(var) => {
+                if let Some(mut value) = self.resolve(var) {
+                    apply_bindings_to_atom_mut(&mut value, &removed);
+                    *atom = value;
                 }
             },
             _ => {},
         });
-        let mut removed = Bindings::new();
-        let mut kept_groups = Vec::new();
-        for var in to_remove {
-            let binding_id = self.binding_by_var.get(&var).copied();
-            match self.remove_var_from_binding(&var) {
-                Some(atom) => removed = removed.add_var_binding(var, atom).unwrap(),
-                None => kept_groups.extend(binding_id.map(|id| (var, id))),
-            }
-        }
-        // A removed variable whose group survives stands for the group in the
-        // remaining values, which the group's remaining variable now names.
-        for (var, binding_id) in kept_groups {
-            if let Some(binding) = self.bindings.get(binding_id) {
-                removed = removed.add_var_binding(var, Atom::Variable(binding.var.clone())).unwrap();
-            }
+        for var in &to_remove {
+            self.remove_var_from_binding(var);
         }
         for binding in &mut self.bindings {
             match &mut binding.atom {
@@ -779,17 +755,39 @@ impl Bindings {
         }
     }
 
-    fn rename_var(&self, var: &VariableAtom, to_remove: &HashSet<VariableAtom>) -> Option<Atom> {
-        let renamed = match self.get_binding(var) {
-            None => None,
-            Some(binding) =>
-                match self.binding_by_var.iter().filter(|(v, &b)| b == binding.id && !to_remove.contains(*v)).next() {
-                    None => None,
-                    Some((v, _)) => Some(Atom::Variable(v.clone())),
-                },
-        };
-        log::trace!("Bindings::rename_var: {} -> {:?}", var, renamed);
-        renamed
+    /// What each variable leaving the store stands for afterwards, decided
+    /// by its group alone, so that every variable of one group is replaced
+    /// alike in whatever order they leave: a variable the group keeps, else
+    /// the group's value, else one name for the whole group. The least
+    /// variable is chosen where there are several, so the names are stable.
+    fn removal_replacements(&self, to_remove: &HashSet<VariableAtom>) -> Bindings {
+        let mut replacements = Bindings::new();
+        if to_remove.is_empty() {
+            return replacements;
+        }
+        let less = |a: &VariableAtom, b: &VariableAtom|
+            a.id.cmp(&b.id).then_with(|| a.name.as_str().cmp(b.name.as_str())).is_lt();
+        let groups = self.bindings.index_upper_bound();
+        let mut kept: Vec<Option<&VariableAtom>> = vec![None; groups];
+        let mut leaving: Vec<Option<&VariableAtom>> = vec![None; groups];
+        for (var, &binding_id) in &self.binding_by_var {
+            let least = if to_remove.contains(var) { &mut leaving[binding_id] } else { &mut kept[binding_id] };
+            if least.map_or(true, |least| less(var, least)) {
+                *least = Some(var);
+            }
+        }
+        for (var, &binding_id) in self.binding_by_var.iter().filter(|(var, _)| to_remove.contains(*var)) {
+            let replacement = match (kept[binding_id], &self.bindings[binding_id].atom) {
+                (Some(kept), _) => Some(Atom::Variable(kept.clone())),
+                (None, Some(value)) => Some(value.clone()),
+                (None, None) => leaving[binding_id].filter(|name| *name != var)
+                    .map(|name| Atom::Variable(name.clone())),
+            };
+            if let Some(replacement) = replacement {
+                replacements = replacements.add_var_binding(var.clone(), replacement).unwrap();
+            }
+        }
+        replacements
     }
 }
 
@@ -1945,6 +1943,38 @@ mod test {
         bindings.apply_and_retain(&mut expr!(), |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("b"));
         assert_eq!(bindings.resolve(&VariableAtom::new("a")), Some(expr!(("plus" "Z" "Z"))));
         assert_eq!(bindings.resolve(&VariableAtom::new("b")), Some(sym!("Z")));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_replaces_every_variable_of_a_removed_group() -> Result<(), &'static str> {
+        // $n = $m = Z leaves the store. The variable removed last used to
+        // carry the value, so one of the two references kept a removed name.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("m"))?
+            .add_var_binding(&VariableAtom::new("n"), sym!("Z"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("plus" n "Z")))?
+            .add_var_binding(&VariableAtom::new("c"), expr!(("plus" m "Z")))?;
+        bindings.apply_and_retain(&mut expr!(), |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("c"));
+        assert_eq!(bindings.resolve(&VariableAtom::new("a")), Some(expr!(("plus" "Z" "Z"))));
+        assert_eq!(bindings.resolve(&VariableAtom::new("c")), Some(expr!(("plus" "Z" "Z"))));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_keeps_references_to_a_removed_group_equal() -> Result<(), &'static str> {
+        // $n = $m has no value and leaves the store: the references to both
+        // must still name one variable.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("m"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("f" n)))?
+            .add_var_binding(&VariableAtom::new("c"), expr!(("g" m)))?;
+        let mut atom = expr!(("h" n m));
+        bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("c"));
+        let argument = |atom: Atom, index: usize| TryInto::<&ExpressionAtom>::try_into(&atom).unwrap().children()[index].clone();
+        let shared = argument(bindings.resolve(&VariableAtom::new("a")).unwrap(), 1);
+        assert_eq!(argument(bindings.resolve(&VariableAtom::new("c")).unwrap(), 1), shared);
+        assert_eq!(atom, Atom::expr([sym!("h"), shared.clone(), shared]));
         Ok(())
     }
 
