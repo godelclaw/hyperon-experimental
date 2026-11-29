@@ -14,7 +14,11 @@
 (= (plus Z $m) $m)
 (= (plus (S $n) $m) (S (plus $n $m)))
 
-; Vectors indexed by their length
+; Vectors indexed by their length. The length is part of a vector's type,
+; `(Vec $t $n)`, so `$n` is an ordinary type variable which matching the
+; arguments fills in. A function which takes an index's value as an
+; argument names it with a binder instead, as `replicate`'s `(: $n Nat)` in
+; d3_deptypes.metta.
 (: Vec (-> Type Nat Type))
 (: Nil (Vec $t Z))
 (: Cons (-> $t (Vec $t $n) (Vec $t (S $n))))
@@ -76,12 +80,15 @@
 ; The type of a message's payload depends on its tag. `case`, `if` and `==`
 ; evaluate while types are compared.
 (= (Payload $tag) (case $tag ((0 Number) (1 String) ($_ Bool))))
+(: Message Type)
+(: Sent (-> Number %Undefined% Message))
 (: message (-> (: $tag Number) (Payload $tag) Message))
-!(assertEqual (get-type (message 0 42)) Message)
-!(assertEqual (get-type (message 1 "hello")) Message)
+(= (message $tag $payload) (Sent $tag $payload))
+!(assertEqual (message 0 42) (Sent 0 42))
+!(assertEqual (message 1 "hello") (Sent 1 "hello"))
 !(assertEqualToResult (get-type (message 1 42)) ())
 
-; A format computes the types of the arguments it formats.
+; A format computes the types of the arguments a template formats.
 (: Format Type)
 (: End Format)
 (: Num (-> Format Format))
@@ -89,12 +96,13 @@
 (= (ArgTypes End) ())
 (= (ArgTypes (Num $rest)) (let $types (ArgTypes $rest) (cons-atom Number $types)))
 (= (ArgTypes (Text $rest)) (let $types (ArgTypes $rest) (cons-atom String $types)))
-(: format (-> (: $f Format) (ArgTypes $f) String))
+(: format (-> String (: $f Format) (ArgTypes $f) String))
+(= (format $template $f $args) (format-args $template $args))
 !(assertEqual
-  (get-type (format (Num (Text End)) (3 "apples")))
-  String)
+  (format "{} {}" (Num (Text End)) (3 "apples"))
+  "3 apples")
 !(assertEqualToResult
-  (get-type (format (Num (Text End)) ("three" "apples")))
+  (get-type (format "{} {}" (Num (Text End)) ("three" "apples")))
   ())
 
 ; A function's type may be computed too.
@@ -114,6 +122,13 @@
 !(assertEqual
   (get-type (let $n (S Z) (Refl $n)))
   (Equal (S Z) (S Z)))
+
+; A computed function type may be dependent too.
+(= (Reflexive $t) (-> (: $x $t) (Equal $x $x)))
+(: reflexive (Reflexive Nat))
+(= (reflexive $n) (Refl $n))
+!(assertEqual (get-type (reflexive (S Z))) (Equal (S Z) (S Z)))
+!(assertEqual (reflexive (S Z)) (Refl (S Z)))
 
 ; Typing never runs a side effect: conversion evaluates only equations and
 ; pure operations, so the counter keeps its value.

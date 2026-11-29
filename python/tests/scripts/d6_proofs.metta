@@ -29,7 +29,8 @@
   (Equal (S (S Z)) (S (S Z))))
 
 ; Equality is a congruence, symmetric and transitive. Each function matches
-; `Refl`, which makes the two sides of its argument the same.
+; `Refl`: matching `(Refl $a)` against `(Equal $a $b)` makes `$b` the same as
+; `$a`, so each result needs only `$a`.
 (: cong-S (-> (Equal $a $b) (Equal (S $a) (S $b))))
 (= (cong-S (Refl $a)) (Refl (S $a)))
 (: sym (-> (Equal $a $b) (Equal $b $a)))
@@ -69,9 +70,11 @@
   (plus-comm (S Z) (S (S Z)))
   (Refl (S (S (S Z)))))
 
-; A wrong step is refused when it is added: here the step forgets the
-; lemma `plus-succ`, so the right side is `(plus $m (S $n))` and not
-; `(S (plus $m $n))`.
+; A wrong step is refused when it is added. This step forgets the lemma
+; `plus-succ`: the declaration asks for
+; `(Equal (S (plus $n $m)) (plus $m (S $n)))`, once `(plus (S $n) $m)` is
+; evaluated, and `cong-S` gives `(Equal (S (plus $n $m)) (S (plus $m $n)))`.
+; `plus-succ` is what relates `(plus $m (S $n))` to `(S (plus $m $n))`.
 !(assertEqualToResult
   (get-type (= (plus-comm (S $n) $m) (cong-S (plus-comm $n $m))))
   ())
@@ -82,7 +85,10 @@
 
 ; MeTTa checks that each equation has the declared type, not that the
 ; equations cover every case or that the recursion ends. A proof also needs
-; these: `(= (loop $n) (loop $n))` has every type it is declared with.
+; these: `(= (loop $n) (loop $n))` has every type it is declared with. The
+; type of an equation is the result type `=` is declared with, `%Undefined%`,
+; when the equation is typed, and nothing when it is not, as for the wrong
+; steps above: so this equation is accepted.
 (: loop (-> (: $n Nat) (Equal $n (S $n))))
 !(assertEqual
   (get-type (= (loop $n) (loop $n)))

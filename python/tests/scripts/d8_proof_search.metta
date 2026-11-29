@@ -4,7 +4,10 @@
 ;
 ; Facts are typed constants and rules are dependent function types, so a
 ; proof is a term whose type is the proved statement. A backward chainer
-; finds proofs, and the type checker checks every proof it finds.
+; finds proofs, and the type checker checks every proof it finds. The
+; chainer is an untyped search over the space's declarations, so this file
+; does not turn on automatic type checking: the search needs no trust,
+; because `get-type`, the trusted checker, checks what it returns.
 ;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
 (: Entity Type)
 (: Socrates Entity)
