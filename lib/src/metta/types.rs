@@ -1020,6 +1020,20 @@ fn instantiate_context_type(typ: &Atom, bindings: &Bindings) -> Atom {
     replace_variables(typ, &values)
 }
 
+/// For a diagnostic: the first of `type_vars` which `left` and `right` both
+/// constrain, to types which do not match, with those two types.
+fn conflicting_variable_type(space: &DynSpace, type_vars: &[VariableAtom], left: &Bindings, right: &Bindings,
+        bindings: &Bindings, compared: impl Fn(&Atom) -> Atom) -> Option<(Atom, Atom)> {
+    type_vars.iter().find_map(|type_var| {
+        let unknown = Atom::Variable(type_var.clone());
+        let in_left = apply_bindings_to_atom_move(unknown.clone(), left);
+        let in_right = apply_bindings_to_atom_move(unknown.clone(), right);
+        let conflict = in_left != unknown && in_right != unknown
+            && match_types_conv(space, &compared(&in_left), &compared(&in_right), bindings).is_empty();
+        conflict.then(|| (in_left, in_right))
+    })
+}
+
 fn merge_type_contexts(space: &DynSpace, left: Bindings, right: &Bindings) -> BindingsSet {
     left.merge_with(right, |current, left, right|
         match_types_conv(space, left, right, current).into_iter().collect())
@@ -1081,11 +1095,14 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
             // Show a variable the body uses at another type than the pattern
             // gives it, or else the two sides' types.
             let conflict = if contexts.is_empty() {
-                body_variable_types.iter().find_map(|(var, in_body)| variable_types.iter()
-                    .find(|(pattern_var, _)| pattern_var == var)
-                    .filter(|(_, in_pattern)| match_types_conv(space, &held.hold(in_pattern),
-                        &held.hold(in_body), &Bindings::new()).is_empty())
-                    .map(|(_, in_pattern)| (in_pattern.clone(), in_body.clone())))
+                let as_bindings = |types: &[(VariableAtom, Atom)]| types.iter()
+                    .try_fold(Bindings::new(), |bindings, (var, typ)| bindings.add_var_binding(var, typ));
+                match (as_bindings(&variable_types), as_bindings(&body_variable_types)) {
+                    (Ok(in_pattern), Ok(in_body)) => conflicting_variable_type(space,
+                        &body_vars.iter().map(variable_type).collect::<Vec<_>>(),
+                        &in_pattern, &in_body, &Bindings::new(), |typ| held.hold(typ)),
+                    _ => None,
+                }
             } else { None };
             let (shown_expected, shown) = conflict.unwrap_or_else(|| (
                 apply_bindings_to_atom_move(pattern_type.as_atom().clone(), pattern_type.variables()),
@@ -1151,13 +1168,10 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
                         .filter(|b| !b.has_loops()).collect();
                     if merged.is_empty() && mismatch.is_none() {
                         // Report a pattern variable the body uses at another type.
-                        mismatch = distinct_variables(pattern).iter().map(variable_type).find_map(|type_var| {
-                            let from_value = apply_bindings_to_atom_move(Atom::Variable(type_var.clone()), &b);
-                            let in_body = apply_bindings_to_atom_move(Atom::Variable(type_var.clone()), body_type.variables());
-                            let conflict = from_value != Atom::Variable(type_var.clone()) && in_body != Atom::Variable(type_var.clone())
-                                && match_types_conv(space, &from_value, &in_body, &b).is_empty();
-                            if conflict { Some((3, from_value, in_body)) } else { None }
-                        });
+                        mismatch = conflicting_variable_type(space,
+                            &distinct_variables(pattern).iter().map(variable_type).collect::<Vec<_>>(),
+                            &b, body_type.variables(), &b, Atom::clone)
+                            .map(|(from_value, in_body)| (3, from_value, in_body));
                     }
                     for b in merged {
                         let typ = replace_variables(&apply_bindings_to_atom_move(body_type.as_atom().clone(), &b), &pattern_values);
