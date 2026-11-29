@@ -762,29 +762,42 @@ impl Bindings {
     /// variable is chosen where there are several, so the names are stable.
     fn removal_replacements(&self, to_remove: &HashSet<VariableAtom>) -> Bindings {
         let mut replacements = Bindings::new();
-        if to_remove.is_empty() {
+        // A variable alone in its group stands for the group's value, if any.
+        let mut shared: Vec<usize> = Vec::new();
+        for var in to_remove {
+            let Some(&binding_id) = self.binding_by_var.get(var) else { continue };
+            let binding = &self.bindings[binding_id];
+            if binding.count == 1 {
+                if let Some(value) = &binding.atom {
+                    replacements = replacements.add_var_binding(var.clone(), value.clone()).unwrap();
+                }
+            } else if !shared.contains(&binding_id) {
+                shared.push(binding_id);
+            }
+        }
+        if shared.is_empty() {
             return replacements;
         }
         let less = |a: &VariableAtom, b: &VariableAtom|
             a.id.cmp(&b.id).then_with(|| a.name.as_str().cmp(b.name.as_str())).is_lt();
-        let groups = self.bindings.index_upper_bound();
-        let mut kept: Vec<Option<&VariableAtom>> = vec![None; groups];
-        let mut leaving: Vec<Option<&VariableAtom>> = vec![None; groups];
-        for (var, &binding_id) in &self.binding_by_var {
-            let least = if to_remove.contains(var) { &mut leaving[binding_id] } else { &mut kept[binding_id] };
-            if least.map_or(true, |least| less(var, least)) {
-                *least = Some(var);
-            }
-        }
-        for (var, &binding_id) in self.binding_by_var.iter().filter(|(var, _)| to_remove.contains(*var)) {
-            let replacement = match (kept[binding_id], &self.bindings[binding_id].atom) {
-                (Some(kept), _) => Some(Atom::Variable(kept.clone())),
-                (None, Some(value)) => Some(value.clone()),
-                (None, None) => leaving[binding_id].filter(|name| *name != var)
-                    .map(|name| Atom::Variable(name.clone())),
-            };
-            if let Some(replacement) = replacement {
-                replacements = replacements.add_var_binding(var.clone(), replacement).unwrap();
+        for binding_id in shared {
+            let members = || self.binding_by_var.iter().filter(move |(_, &id)| id == binding_id).map(|(var, _)| var);
+            let least = |leaving: bool| members().filter(|var| to_remove.contains(*var) == leaving)
+                .fold(None, |least: Option<&VariableAtom>, var| match least {
+                    Some(least) if !less(var, least) => Some(least),
+                    _ => Some(var),
+                });
+            let kept = least(false);
+            let name = least(true);
+            for var in members().filter(|var| to_remove.contains(*var)) {
+                let replacement = match (kept, &self.bindings[binding_id].atom) {
+                    (Some(kept), _) => Some(Atom::Variable(kept.clone())),
+                    (None, Some(value)) => Some(value.clone()),
+                    (None, None) => name.filter(|name| *name != var).map(|name| Atom::Variable(name.clone())),
+                };
+                if let Some(replacement) = replacement {
+                    replacements = replacements.add_var_binding(var.clone(), replacement).unwrap();
+                }
             }
         }
         replacements
