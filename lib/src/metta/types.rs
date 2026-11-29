@@ -26,10 +26,14 @@
 //!   `(Vec $t (+ 1 1))` matches `(Vec $t 2)` (see [match_types_conv]).
 //! - A variable has one type wherever it occurs in an atom, tuples included
 //!   (see [variable_type]), and a declared row types an expression only when
-//!   the expression is an instance of the row's subject.
+//!   the expression is an instance of the row's subject. A variable head is
+//!   also read as an application of the function it may be bound to.
 //! - An equation `(= pattern body)` is typed when the body has the pattern's
 //!   type with the pattern's variables held fixed, and `let` is typed as the
 //!   application of a function `(-> (: $x A) T)` to its value.
+//! - While the interpreter checks the atoms it passes and returns, a free
+//!   variable is an unknown atom without a type (see `ValueTyping`), as it is
+//!   without dependent types.
 
 use super::*;
 use hyperon_atom::matcher::{Bindings, BindingsSet, apply_bindings_to_atom_move, atoms_are_equivalent};
@@ -273,11 +277,11 @@ pub(crate) fn declaration_scope_error(atom: &Atom) -> Option<Atom> {
     None
 }
 
-fn check_arg_types(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom, typed_vars: &[VariableAtom]) -> () {
+fn check_arg_types(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom, typed_vars: &[VariableAtom], bindings: Bindings) -> () {
     if actual.len() != expected.len() {
         types.push(AtomType::error(fn_type_atom.clone(), Atom::expr([ERROR_SYMBOL, atom.clone(), INCORRECT_NUMBER_OF_ARGUMENTS_SYMBOL])));
     } else {
-        check_arg_types_internal(space, args, actual, meta, expected, Bindings::new(), types, fn_type_atom, atom, ret_typ, actual.len(), typed_vars);
+        check_arg_types_internal(space, args, actual, meta, expected, bindings, types, fn_type_atom, atom, ret_typ, actual.len(), typed_vars);
     }
 }
 
@@ -300,10 +304,11 @@ fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomT
             // A meta-type asks for an atom's kind, which a variable has only
             // once it is bound: it leaves a variable argument unchecked, and
             // the variable keeps the type its other uses give it.
+            let meta_parameter = meta.contains(expected)
+                || (matches!(arg, Atom::Variable(_)) && is_meta_type(expected));
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected)
-                || (matches!(arg, Atom::Variable(_)) && is_meta_type(expected));
+                || meta_parameter;
             // Error records carry the failing function's type, not a type of
             // the argument. Preserve errors when no valid type remains, while
             // leaving unchecked and matching meta-type parameters unchanged.
@@ -311,8 +316,12 @@ fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomT
                 types.extend(actual.iter().cloned());
                 return;
             }
-            // An argument's typing brings the types it gave its variables.
-            let matches: &mut dyn Iterator<Item=Bindings> = if undefined_or_meta {
+            // An argument's typing brings the types it gave its variables, but
+            // a meta-typed parameter takes its argument unevaluated, as data,
+            // whose own typing constrains nothing.
+            let matches: &mut dyn Iterator<Item=Bindings> = if meta_parameter {
+                &mut std::iter::once(bindings.clone())
+            } else if undefined_or_meta {
                 &mut unchecked_argument_bindings(space, actual, &bindings).into_iter()
             } else {
                 &mut actual.into_iter()
@@ -370,8 +379,8 @@ fn resolved_variable_types(bindings: &Bindings, typed_vars: &[VariableAtom]) -> 
 }
 
 /// The bindings an unchecked argument position passes on: the types its
-/// typings gave its variables, once for each distinct way, or the current
-/// bindings when they gave none.
+/// typings gave its variables, once for each distinct way, and the current
+/// bindings when a typing gave none or the argument has no valid typing.
 fn unchecked_argument_bindings(space: &DynSpace, actual: &[AtomType], bindings: &Bindings) -> Vec<Bindings> {
     let mut result: Vec<Bindings> = Vec::new();
     for typ in actual.iter().filter(|typ| typ.is_valid() && !typ.variables().is_empty()) {
@@ -380,7 +389,9 @@ fn unchecked_argument_bindings(space: &DynSpace, actual: &[AtomType], bindings: 
             if !result.contains(&b) { result.push(b); }
         }
     }
-    if result.is_empty() && actual.iter().all(|typ| typ.is_error() || typ.variables().is_empty()) {
+    let unconstrained = actual.iter().any(|typ| typ.is_valid() && typ.variables().is_empty())
+        || actual.iter().all(|typ| !typ.is_valid());
+    if unconstrained && !result.contains(bindings) {
         result.push(bindings.clone());
     }
     result
@@ -733,12 +744,73 @@ fn get_atom_types_internal(space: &DynSpace, atom: &Atom) -> Vec<AtomType> {
 }
 
 /// The typings of a term in which a variable has its variable's type, so a
-/// tuple of variables has the tuple of their types.
+/// tuple of variables has the tuple of their types. While the interpreter
+/// checks values, a variable has no type (see [ValueTyping]).
 fn iter_term_types<'a>(space: &'a DynSpace, part: &Atom) -> Box<dyn Iterator<Item = AtomType> + 'a> {
     match part {
-        Atom::Variable(var) => Box::new(std::iter::once(AtomType::value(Atom::Variable(variable_type(var))))),
+        Atom::Variable(var) if !typing_values() =>
+            Box::new(std::iter::once(AtomType::value(Atom::Variable(variable_type(var))))),
         _ => iter_atom_types_internal(space, part, false),
     }
+}
+
+thread_local! {
+    static VALUE_TYPING: Cell<bool> = Cell::new(false);
+}
+
+/// Typing of the values the interpreter passes and returns. A variable which
+/// is still free when a value is checked stands for an unknown atom, not for
+/// a variable of the program: it has no type, and its occurrences constrain
+/// nothing, so `(if (== $x ($x $y)) ...)` compares a variable with a term
+/// containing it. `get-type`, automatic type checking and the checks of
+/// equations and `let` type a program's variables by their uses. The scope
+/// lasts while the guard lives; the interpreter holds it while it consumes
+/// the types of an expression's head and arguments, or of a result.
+pub(crate) struct ValueTyping(bool);
+
+impl ValueTyping {
+    pub(crate) fn enter() -> Self {
+        Self(VALUE_TYPING.with(|typing| typing.replace(true)))
+    }
+}
+
+impl Drop for ValueTyping {
+    fn drop(&mut self) {
+        VALUE_TYPING.with(|typing| typing.set(self.0));
+    }
+}
+
+fn typing_values() -> bool {
+    VALUE_TYPING.with(Cell::get)
+}
+
+thread_local! {
+    static PATTERN_TYPING: Cell<bool> = Cell::new(false);
+}
+
+/// Typing of an equation's or a let's pattern, which is matched rather than
+/// evaluated: a variable-headed part of it is a tuple, not an application.
+struct PatternTyping(bool);
+
+impl PatternTyping {
+    fn enter() -> Self {
+        Self(PATTERN_TYPING.with(|typing| typing.replace(true)))
+    }
+}
+
+impl Drop for PatternTyping {
+    fn drop(&mut self) {
+        PATTERN_TYPING.with(|typing| typing.set(self.0));
+    }
+}
+
+fn typing_patterns() -> bool {
+    PATTERN_TYPING.with(Cell::get)
+}
+
+fn pattern_types(space: &DynSpace, pattern: &Atom) -> Vec<AtomType> {
+    let _patterns = PatternTyping::enter();
+    term_types(space, pattern)
 }
 
 /// Builds expression type information while enumerating tuple types in the
@@ -940,7 +1012,7 @@ fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, t
     let arg_types = type_info.arg_types;
     let typed_vars: Vec<VariableAtom> = atom.iter().filter_type::<&VariableAtom>()
         .map(variable_type).unique().collect();
-    let mut types = Vec::with_capacity(type_info.op_func_types.len());
+    let mut types = Vec::with_capacity(type_info.op_func_types.len() + 1);
     for fn_type in type_info.op_func_types.into_iter() {
         if fn_type.is_error() {
             types.push(fn_type);
@@ -948,7 +1020,30 @@ fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, t
         }
         let (expected, ret_typ) = get_arg_types(&fn_type);
         let fn_type_atom = fn_type.as_atom();
-        check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom, &typed_vars);
+        check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom, &typed_vars, Bindings::new());
+    }
+    // A variable head may be bound to a function: `($f $x)` is also the
+    // application of `$f`, whose type is then an arrow from the arguments'
+    // types to an unknown result. A type its other uses give `$f` decides
+    // between the readings. A pattern is matched rather than evaluated, so
+    // it has only the tuple reading.
+    if let (Some(Atom::Variable(head)), false, false) = (expr.children().first(), typing_patterns(), typing_values()) {
+        // A variable applied to itself would need a type containing itself,
+        // which no type is: that application's result is simply unknown.
+        if args.iter().any(|arg| arg.iter().filter_type::<&VariableAtom>().any(|var| var == head)) {
+            types.push(AtomType::application(ATOM_TYPE_UNDEFINED));
+            return types;
+        }
+        let unknown = |name: &str| Atom::Variable(VariableAtom::new(name).make_unique());
+        let expected: Vec<Atom> = args.iter().map(|_| unknown("arg")).collect();
+        let ret_typ = unknown("result");
+        let mut arrow = vec![ARROW_SYMBOL];
+        arrow.extend(expected.iter().cloned());
+        arrow.push(ret_typ.clone());
+        let fn_type_atom = Atom::expr(arrow);
+        if let Ok(bindings) = Bindings::new().add_var_binding(variable_type(head), fn_type_atom.clone()) {
+            check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, &expected, &ret_typ, atom, &fn_type_atom, &typed_vars, bindings);
+        }
     }
     log::trace!("get_application_types: function application {} types {}", atom, types.iter().format(", "));
     types
@@ -1062,7 +1157,7 @@ fn side_variable_types(vars: &[VariableAtom], typing: &AtomType) -> Vec<(Variabl
 /// with `(: bad (-> (: $x Nat) (Equal $x $x)))` neither is
 /// `(= (bad $n) (Refl Z))`. Variables the pattern leaves untyped are gradual.
 fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, equality_types: &[AtomType]) -> Vec<AtomType> {
-    let pattern_types = term_types(space, pattern);
+    let pattern_types = pattern_types(space, pattern);
     let body_types = term_types(space, body);
     let errors: Vec<AtomType> = pattern_types.iter().chain(body_types.iter())
         .filter(|typ| typ.is_error()).cloned().collect();
@@ -1071,7 +1166,12 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
     }
     let pattern_vars = distinct_variables(pattern);
     let body_vars = distinct_variables(body);
-    for pattern_type in pattern_types.iter().filter(|typ| typ.is_valid()) {
+    // An equation defines a function on the patterns its declaration types.
+    // A pattern typed only as data, a tuple or a declared expression, says
+    // how data rewrites; with variables in it, it is not checked, as before
+    // variables had types.
+    let data_pattern = !pattern_vars.is_empty();
+    for pattern_type in pattern_types.iter().filter(|typ| typ.is_valid() && !(data_pattern && !typ.is_application())) {
         let mut mismatches = Vec::new();
         let mut checked = false;
         let variable_types = side_variable_types(&pattern_vars, pattern_type);
@@ -1087,7 +1187,12 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
             .try_fold(Bindings::new(), |bindings, (var, typ)| bindings.add_var_binding(var, held.hold(&typ)));
         let fixed = bind_types(variable_types.clone());
         let Ok(fixed) = fixed else { continue };
-        for body_type in body_types.iter().filter(|typ| typ.is_valid()) {
+        // A meta-typed result asks for the body's kind, as a meta-typed
+        // parameter asks for its argument's.
+        if is_meta_type(pattern_type.as_atom()) && check_meta_type(body, pattern_type.as_atom()) {
+            checked = true;
+        }
+        for body_type in body_types.iter().filter(|typ| typ.is_valid() && !checked) {
             let body_variable_types = side_variable_types(&body_vars, body_type);
             let Ok(body_context) = bind_types(body_variable_types.clone()) else { continue };
             let actual = held.hold(body_type.as_atom());
@@ -1153,7 +1258,7 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
         _ => distinct_variables(pattern).into_iter().map(|var| (var, ATOM_TYPE_UNDEFINED)).collect(),
     };
     let value_types = term_types(space, value);
-    let pattern_types = term_types(space, pattern);
+    let pattern_types = pattern_types(space, pattern);
     let body_types = term_types(space, body);
     let mut types = Vec::new();
     let mut mismatch = None;
@@ -1456,6 +1561,11 @@ impl Drop for ConversionScope {
 pub fn match_types_conv(space: &DynSpace, left: &Atom, right: &Atom, bindings: &Bindings) -> Vec<Bindings> {
     let left = instantiate_context_type(left, bindings);
     let right = instantiate_context_type(right, bindings);
+    // A value of type Atom is an atom of unknown type and kind: it matches
+    // any type, as in the interpreter, but not a narrower meta-type.
+    if (left == ATOM_TYPE_ATOM && !is_meta_type(&right)) || (right == ATOM_TYPE_ATOM && !is_meta_type(&left)) {
+        return vec![bindings.clone()];
+    }
     let matched: Vec<Bindings> = match_reducted_types(&left, &right)
         .flat_map(|b| b.merge(bindings)).filter(|b| !b.has_loops()).collect();
     if !matched.is_empty() || CONVERTING.with(Cell::get) {
@@ -2389,6 +2499,97 @@ mod tests {
             assert!(result[0].is_error());
         }
         assert_eq!(types("(unknown-head unknown-argument)"), vec![AtomType::undefined()]);
+    }
+
+    #[test]
+    fn a_variable_head_may_be_applied() {
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: A Type) (: B Type)
+            (: M (-> Type Type))
+            (: mkM (-> $T (M $T)))
+            (: bind (-> (M $T) (-> $T $U) (M $U)))
+            (: twice (-> (-> Number) Number))
+            (: swap (-> ($a $b) ($b $a)))
+            (: needA (-> A B))
+        ");
+        let valid = |text: &str| get_atom_types(&space, &atom(text)).iter().any(AtomType::is_valid);
+        // A function passed as a variable is applied in the body.
+        assert!(valid("(= (bind (mkM $val) $func) (mkM ($func $val)))"));
+        assert!(valid("(= (twice $f) (+ ($f) ($f)))"));
+        // A variable whose type is a type variable held fixed is not a function.
+        assert!(valid("(= (swap ($x $y)) ($y $x))"));
+        assert!(!valid("(= (swap ($x $y)) ($x $y))"));
+        // A non-function use refutes the application reading.
+        assert!(!valid("(= (twice $f) (needA $f))"));
+        // A variable applied to itself has an unknown result.
+        assert!(valid("(= (twice $f) (+ ($f $f) 1))"));
+    }
+
+    #[test]
+    fn meta_typed_results_and_atom_values_match_as_arguments_do() {
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: Z Nat)
+            (: pair (-> Expression))
+            (: five (-> Expression))
+            (: anything (-> Atom))
+            (: needNat (-> Nat Bool))
+        ");
+        let valid = |text: &str| get_atom_types(&space, &atom(text)).iter().any(AtomType::is_valid);
+        // An expression is an Expression, and a number is not.
+        assert!(valid("(= (pair) (1 2))"));
+        assert!(!valid("(= (five) 5)"));
+        // A value of type Atom matches any type.
+        assert_eq!(get_atom_types(&space, &atom("(needNat (anything))")), vec![typ_app!(Bool)]);
+    }
+
+    #[test]
+    fn an_equation_on_data_with_variables_is_not_checked() {
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: A Type) (: B Type) (: C Type)
+            (: a A) (: b B) (: c C)
+            (: M (-> Type Type))
+            (: mkM (-> $T (M $T)))
+        ");
+        let valid = |text: &str| get_atom_types(&space, &atom(text)).iter().any(AtomType::is_valid);
+        // Applying data, as a monad's bind written as a tuple, rewrites data.
+        assert!(valid("(= ((mkM $val) $func) (mkM ($func $val)))"));
+        // A ground tuple is still checked.
+        assert!(!valid("(= (a b) c)"));
+    }
+
+    #[test]
+    fn data_passed_to_a_meta_typed_parameter_constrains_nothing() {
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: A Type) (: B Type)
+            (: needA (-> A B))
+            (: needB (-> B B))
+            (: quoted (-> Atom Atom Bool))
+            (: f (-> A Bool))
+        ");
+        let valid = |text: &str| get_atom_types(&space, &atom(text)).iter().any(AtomType::is_valid);
+        // Unevaluated arguments are data: their variables' uses do not meet.
+        assert!(valid("(quoted (needA $x) (needB $x))"));
+        assert!(valid("(quoted ($p $x $y) ($p $y))"));
+        assert!(valid("(= (f $x) (quoted ($x $x) ($x)))"));
+    }
+
+    #[test]
+    fn a_free_variable_in_a_checked_value_is_unknown() {
+        // At run time a free variable is unknown data: comparing it with a
+        // term which contains it is not a type error, as it is statically.
+        let metta = Metta::new(Some(EnvBuilder::test_env()));
+        let result = metta.run(SExprParser::new("
+            (: f (-> A B C))
+            (: g (-> C D))
+            !(if (== $x ($x $y)) yes no)
+            !(get-type (== $x ($x $y)))
+            !(g (f $z $z))
+        "));
+        assert_eq!(result, Ok(vec![vec![sym!("no")], vec![], vec![expr!("g" ("f" z z))]]));
     }
 
     #[test]

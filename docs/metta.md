@@ -220,12 +220,22 @@ context of a space, an atom has zero or more types.
    variables may not be chosen to match the row.
 2. **Variables.** Each variable of an atom has one type wherever it occurs: an
    unknown type which each use of the variable refines. A variable alone has
-   the type `%Undefined%`.
+   the type `%Undefined%`. While the interpreter checks the atoms it passes and
+   returns, a variable still free in them stands for an unknown atom, not for
+   a variable of the program: it has no type, so
+   `(if (== $x ($x $y)) yes no)` compares a variable with a term which
+   contains it. `get-type`, automatic type checking and the rules below for
+   equations and `let` type a program's variables by their uses.
 3. **Tuples.** An expression whose head has a non-function type has the tuple
    of its parts' types: `(a b)` has the type `(A B)` when `(: a A)` and
    `(: b B)`. A variable shared by its parts must have types that agree up to
    conversion. With `(: needA (-> A B))`, `((needA $x) $x)` has type `(B A)`.
-   Conflicting constraints give a type error if there is no other typing.
+   Conflicting constraints give a type error if there is no other typing. A
+   variable head may be bound to a function, so `($f $x)` is also the
+   application of `$f`, whose type is then an arrow from the arguments' types
+   to an unknown result; the type `$f`'s other uses give it decides between
+   the readings. A pattern is matched rather than evaluated, so it has only
+   the tuple reading.
 4. **Applications.** `(f a1 ... aN)` with `(: f (-> T1 ... TN R))` has the type
    `R` when each `ai` has the type `Ti` and shared variable types agree by
    conversion. A head whose type converts to such an arrow applies the same
@@ -235,6 +245,10 @@ context of a space, an atom has zero or more types.
    dependent position `(: $x Ti)` binds `$x` to `ai` in the positions after it
    and in `R`. A domain can use earlier binders. A reference to its own binder
    or a later binder is out of scope. The argument as written is the index.
+   A meta-typed parameter takes its argument unevaluated, as data, and checks
+   only its kind: the argument's own typing constrains nothing, and a variable
+   argument, whose kind is known only once it is bound, keeps the type its
+   other uses give it.
    So `(Refl 42)` has the type `(Equal 42 42)` when
    `(: Refl (-> (: $x $a) (Equal $x $x)))`, where `(-> $a (Equal $a $a))`
    would give `(Equal Number Number)`.
@@ -251,7 +265,12 @@ context of a space, an atom has zero or more types.
    body has the pattern's type. The pattern's variables and the free variables
    of its types are held fixed, and arrow binders keep their scope. The body
    is checked for every applicable type of the pattern. Shared variables'
-   types agree up to conversion.
+   types agree up to conversion. A meta-typed result is satisfied by a body of
+   that kind, as a meta-typed parameter by its argument: with
+   `(: pair (-> Expression))`, `(= (pair) (1 2))` is typed. An equation whose
+   pattern is typed only as data, a tuple such as `((mkM $val) $func)` or a
+   declared expression, says how data rewrites: when the pattern has
+   variables, it is not checked.
    - With `(: Cons (-> $t (Vec $t $n) (Vec $t (S $n))))` and
      `(: drop (-> (Vec $t (S $n)) (Vec $t $n)))`, the equation
      `(= (drop (Cons $h $tl)) $tl)` is typed: `Cons` gives `$tl` the type
@@ -273,9 +292,10 @@ context of a space, an atom has zero or more types.
      `(: needB (-> B B))`.
 
    `let*` is typed as the nested `let`s it stands for.
-8. **Gradual types.** `%Undefined%` matches any type at any depth, and the
-   meta-type `Atom` matches any type. An atom which has no other type has the
-   type `%Undefined%`.
+8. **Gradual types.** `%Undefined%` matches any type at any depth. The
+   meta-type `Atom` accepts any atom as a parameter's type; as a value's type
+   it matches any type but a narrower meta-type, since the value's kind is
+   unknown. An atom which has no other type has the type `%Undefined%`.
 
 When automatic type checking is on, an atom without a type is not added to
 the space.

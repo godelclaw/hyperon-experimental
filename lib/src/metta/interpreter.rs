@@ -1085,6 +1085,7 @@ fn get_meta_type(atom: &Atom) -> Atom {
 
 fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -> MettaResult {
     let space = space.as_gnd::<DynSpace>().unwrap();
+    let _values = ValueTyping::enter();
     let types = iter_atom_types(space, &atom);
 
     let mut errors = Vec::new();
@@ -1170,6 +1171,7 @@ fn interpret_expression(args: Atom, bindings: Bindings) -> MettaResult {
     match atom_as_slice(&expr) {
         Some([op, _args @ ..]) => {
             let space_ref = space.as_gnd::<DynSpace>().unwrap();
+            let _values = ValueTyping::enter();
             let actual_types: Vec<AtomType> = get_atom_types(space_ref, op).into_iter()
                 .map(|typ| head_type(space_ref, typ)).collect();
 
