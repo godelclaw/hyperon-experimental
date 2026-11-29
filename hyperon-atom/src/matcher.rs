@@ -292,13 +292,18 @@ impl Bindings {
         }
     }
 
-    fn add_var_equality_internal(mut self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+    fn add_var_equality_internal(self, a: &VariableAtom, b: &VariableAtom) -> BindingsSet {
+        self.add_var_equality_with(a, b, &Self::match_values)
+    }
+
+    fn add_var_equality_with(mut self, a: &VariableAtom, b: &VariableAtom,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let result = match (self.binding_by_var.get(a), self.binding_by_var.get(b)) {
             (Some(&a_binding_id), Some(&b_binding_id))  =>
                 if a_binding_id == b_binding_id {
                     BindingsSet::from(self)
                 } else {
-                    self.merge_bindings(a_binding_id, b_binding_id)
+                    self.merge_bindings(a_binding_id, b_binding_id, match_values)
                 }
             (Some(&binding_id), None) => {
                 self.add_var_to_binding(binding_id, b.clone());
@@ -325,7 +330,8 @@ impl Bindings {
     }
 
     /// Internal function used by the [Bindings::add_var_equality] implementation
-    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize) -> BindingsSet {
+    fn merge_bindings(mut self, a_binding_id: usize, b_binding_id: usize,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         let a_binding = &self.bindings[a_binding_id];
         let b_binding = &self.bindings[b_binding_id];
         match (&a_binding.atom, &b_binding.atom) {
@@ -334,7 +340,7 @@ impl Bindings {
                     self.move_binding_to_binding(b_binding_id, a_binding_id);
                     BindingsSet::from(self)
                 } else {
-                    self.match_values(&a_atom, &b_atom)
+                    match_values(&self, a_atom, b_atom)
                 }
             },
             (None, Some(_)) => {
@@ -390,7 +396,14 @@ impl Bindings {
         }
     }
 
-    fn add_var_binding_internal<T1, T2>(mut self, var: T1, value: T2) -> BindingsSet
+    fn add_var_binding_internal<T1, T2>(self, var: T1, value: T2) -> BindingsSet
+        where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
+    {
+        self.add_var_binding_with(var, value, &Self::match_values)
+    }
+
+    fn add_var_binding_with<T1, T2>(mut self, var: T1, value: T2,
+        match_values: &impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet
         where T1: RefOrMove<VariableAtom>, T2: RefOrMove<Atom>
     {
         let trace_parameters = match log::log_enabled!(log::Level::Trace) {
@@ -405,7 +418,7 @@ impl Bindings {
                         if current == value.as_ref() {
                             BindingsSet::from(self)
                         } else {
-                            self.match_values(current, value.as_ref())
+                            match_values(&self, current, value.as_ref())
                         }
                     },
                     None => {
@@ -444,6 +457,13 @@ impl Bindings {
     /// assert_eq!(binds.merge(&incomp), BindingsSet::empty());
     /// ```
     pub fn merge(self, other: &Bindings) -> BindingsSet {
+        self.merge_with(other, Self::match_values)
+    }
+
+    /// Merge binding records with a comparison for conflicting assigned values.
+    /// The comparison returns compatible extensions of the current bindings.
+    pub fn merge_with(self, other: &Bindings,
+        match_values: impl Fn(&Self, &Atom, &Atom) -> BindingsSet) -> BindingsSet {
         log::trace!("Bindings::merge: {} ^ {}", self, other);
         let trace_self = match log::log_enabled!(log::Level::Trace) {
             true => Some(self.clone()),
@@ -456,19 +476,25 @@ impl Bindings {
             return self.into()
         }
 
-        let (results, _) = other.binding_by_var.iter().fold((smallvec::smallvec![self], HashMap::new()),
+        // Visit the variables in a fixed order: the first variable of a group
+        // of equal variables names the group in the result, which hashing
+        // should not choose.
+        let mut vars: smallvec::SmallVec<[(&VariableAtom, &usize); 8]> = other.binding_by_var.iter().collect();
+        vars.sort_unstable_by(|(a, a_id), (b, b_id)| a_id.cmp(b_id)
+            .then(a.id.cmp(&b.id)).then_with(|| a.name.as_str().cmp(b.name.as_str())));
+        let (results, _) = vars.into_iter().fold((smallvec::smallvec![self], HashMap::new()),
             |(results, mut other_vars_merged), (var, binding_id)| -> (smallvec::SmallVec<[Bindings; 1]>, HashMap<usize, &VariableAtom>) {
                 let mut all_results = smallvec::smallvec![];
                 log::trace!("next_var: var: {}, binding_id: {}", var, binding_id);
 
                 if let Some(first_binding) = other_vars_merged.get(binding_id) {
                     all_results.extend(results.into_iter()
-                        .flat_map(|r| r.add_var_equality_internal(first_binding, var)));
+                        .flat_map(|r| r.add_var_equality_with(first_binding, var, &match_values)));
                 } else {
                     let binding = other.get_binding(var).expect("Unexpected state");
                     if let Some(atom) = &binding.atom {
                         all_results.extend(results.into_iter()
-                            .flat_map(|r| r.add_var_binding_internal(var, atom)));
+                            .flat_map(|r| r.add_var_binding_with(var, atom, &match_values)));
                     } else {
                         all_results = results;
                     }
@@ -725,10 +751,19 @@ impl Bindings {
             _ => {},
         });
         let mut removed = Bindings::new();
+        let mut kept_groups = Vec::new();
         for var in to_remove {
-            let atom = self.remove_var_from_binding(&var);
-            if let Some(atom) = atom {
-                removed = removed.add_var_binding(var, atom).unwrap();
+            let binding_id = self.binding_by_var.get(&var).copied();
+            match self.remove_var_from_binding(&var) {
+                Some(atom) => removed = removed.add_var_binding(var, atom).unwrap(),
+                None => kept_groups.extend(binding_id.map(|id| (var, id))),
+            }
+        }
+        // A removed variable whose group survives stands for the group in the
+        // remaining values, which the group's remaining variable now names.
+        for (var, binding_id) in kept_groups {
+            if let Some(binding) = self.bindings.get(binding_id) {
+                removed = removed.add_var_binding(var, Atom::Variable(binding.var.clone())).unwrap();
             }
         }
         for binding in &mut self.bindings {
@@ -1896,6 +1931,20 @@ mod test {
         bindings.apply_and_retain(&mut atom, |v| *v == VariableAtom::new("retained"));
         assert_eq!(bindings, bind!{ retained: expr!(retained) });
         assert_eq!(atom, expr!((retained)));
+        Ok(())
+    }
+
+    #[test]
+    fn bindings_retain_renames_removed_variable_in_retained_values() -> Result<(), &'static str> {
+        // `$n` leaves, but its group survives through `$b`, so the value of
+        // `$a` must not keep referring to it.
+        let mut bindings = Bindings::new()
+            .add_var_equality(&VariableAtom::new("n"), &VariableAtom::new("b"))?
+            .add_var_binding(&VariableAtom::new("b"), sym!("Z"))?
+            .add_var_binding(&VariableAtom::new("a"), expr!(("plus" n "Z")))?;
+        bindings.apply_and_retain(&mut expr!(), |v| *v == VariableAtom::new("a") || *v == VariableAtom::new("b"));
+        assert_eq!(bindings.resolve(&VariableAtom::new("a")), Some(expr!(("plus" "Z" "Z"))));
+        assert_eq!(bindings.resolve(&VariableAtom::new("b")), Some(sym!("Z")));
         Ok(())
     }
 
