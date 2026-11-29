@@ -1331,18 +1331,6 @@ fn check_if_function_type_is_applicable<'a>(expr: &'a Atom, op_type: &'a Atom, e
         actual_args, arg_types, expected_type, space, bindings)
 }
 
-fn is_meta_type(atom: &Atom) -> bool {
-    if *atom == ATOM_TYPE_ATOM
-        || *atom == ATOM_TYPE_SYMBOL
-        || *atom == ATOM_TYPE_VARIABLE
-        || *atom == ATOM_TYPE_EXPRESSION
-        || *atom == ATOM_TYPE_GROUNDED {
-        true
-    } else {
-        false
-    }
-}
-
 fn match_meta_types(actual: &Atom, expected: &Atom) -> bool {
     if *expected == ATOM_TYPE_ATOM {
         true

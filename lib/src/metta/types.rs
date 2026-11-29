@@ -297,9 +297,13 @@ fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomT
                 },
                 None => bindings,
             };
+            // A meta-type asks for an atom's kind, which a variable has only
+            // once it is bound: it leaves a variable argument unchecked, and
+            // the variable keeps the type its other uses give it.
             let undefined_or_meta = actual.is_empty()
                 || *expected == ATOM_TYPE_UNDEFINED
-                || meta.contains(expected);
+                || meta.contains(expected)
+                || (matches!(arg, Atom::Variable(_)) && is_meta_type(expected));
             // Error records carry the failing function's type, not a type of
             // the argument. Preserve errors when no valid type remains, while
             // leaving unchecked and matching meta-type parameters unchanged.
@@ -1592,6 +1596,10 @@ pub fn get_meta_type(atom: &Atom) -> Atom {
     }
 }
 
+pub(crate) fn is_meta_type(typ: &Atom) -> bool {
+    [ATOM_TYPE_ATOM, ATOM_TYPE_SYMBOL, ATOM_TYPE_VARIABLE, ATOM_TYPE_GROUNDED, ATOM_TYPE_EXPRESSION].contains(typ)
+}
+
 fn check_meta_type(atom: &Atom, typ: &Atom) -> bool {
     *typ == ATOM_TYPE_ATOM || *typ == get_meta_type(atom)
 }
@@ -2381,6 +2389,26 @@ mod tests {
             assert!(result[0].is_error());
         }
         assert_eq!(types("(unknown-head unknown-argument)"), vec![AtomType::undefined()]);
+    }
+
+    #[test]
+    fn a_meta_type_parameter_leaves_a_variable_unchecked() {
+        // A meta-type is a kind of atom, which a pattern variable has only
+        // once it is bound: its use does not refute the variable's type.
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: Z Nat)
+            (: needNat (-> Nat Nat))
+            (: takes-expression (-> Expression Nat))
+            (: takes-grounded (-> Grounded Nat))
+            (: f (-> Nat Nat))
+            (: g (-> Nat Nat))
+        ");
+        let valid = |text: &str| get_atom_types(&space, &atom(text)).iter().any(AtomType::is_valid);
+        assert!(valid("(= (f $x) (takes-expression $x))"));
+        assert!(valid("(= (g $x) (needNat (takes-grounded $x)))"));
+        // An argument which is not a variable keeps its kind check.
+        assert!(!valid("(takes-expression Z)"));
     }
 
     #[test]
