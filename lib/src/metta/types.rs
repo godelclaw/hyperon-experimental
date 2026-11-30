@@ -90,12 +90,15 @@ fn query_has_type(space: &DynSpace, sub_type: &Atom, super_type: &Atom) -> Bindi
     space.borrow().query(&typeof_query(sub_type, super_type))
 }
 
-fn query_super_types(space: &DynSpace, sub_type: &Atom) -> Vec<Atom> {
+fn query_super_types(space: &DynSpace, sub_type: &Atom, context: Option<&TypingContext>) -> Vec<Atom> {
     // TODO: query should check that sub type is a type and not another typed symbol
     let var_x = VariableAtom::new("X").make_unique();
     let super_types = space.borrow().query(&isa_query(&sub_type, &Atom::Variable(var_x.clone())));
     let atom_x = Atom::Variable(var_x);
-    super_types.into_iter().map(|bindings| { apply_bindings_to_atom_move(atom_x.clone(), &bindings) }).collect()
+    super_types.into_iter()
+        .filter(|bindings| context.map_or(true, |context| context.permits_tuple_heads(space, bindings)))
+        .map(|bindings| apply_bindings_to_atom_move(atom_x.clone(), &bindings))
+        .collect()
 }
 
 /// Lazily enumerates types followed by their supertypes.
@@ -115,6 +118,8 @@ struct TypeClosure<'a> {
     types: Vec<Atom>,
     /// For each type the index of the type it was derived from
     parents: Vec<Option<usize>>,
+    /// Contexts of seed types that were derived as open tuples.
+    tuple_contexts: Vec<(usize, TypingContext)>,
     yielded: usize,
     /// Index of the first type found by the last round
     round_start: usize,
@@ -128,8 +133,17 @@ struct TypeClosure<'a> {
 impl<'a> TypeClosure<'a> {
     fn new(space: &'a DynSpace, types: Vec<Atom>) -> Self {
         let parents = vec![None; types.len()];
-        Self { space, types, parents, yielded: 0, round_start: 0, depth: 0,
+        Self { space, types, parents, tuple_contexts: vec![], yielded: 0, round_start: 0, depth: 0,
             limit: type_search_depth(), finished: false }
+    }
+
+    fn tuple_context(&self, mut index: usize) -> Option<&TypingContext> {
+        if self.tuple_contexts.is_empty() { return None; }
+        while let Some(parent) = self.parents[index] {
+            index = parent;
+        }
+        self.tuple_contexts.binary_search_by_key(&index, |(seed, _)| *seed).ok()
+            .map(|index| &self.tuple_contexts[index].1)
     }
 
     fn repeats_ancestor(&self, index: usize, typ: &Atom) -> bool {
@@ -152,7 +166,7 @@ impl Iterator for TypeClosure<'_> {
         if self.yielded == self.types.len() {
             let mut found = Vec::new();
             for index in self.round_start..self.types.len() {
-                for super_type in query_super_types(self.space, &self.types[index]) {
+                for super_type in query_super_types(self.space, &self.types[index], self.tuple_context(index)) {
                     if !self.types.contains(&super_type) && !self.repeats_ancestor(index, &super_type) {
                         found.push((super_type, index));
                     }
@@ -277,15 +291,15 @@ pub(crate) fn declaration_scope_error(atom: &Atom) -> Option<Atom> {
     None
 }
 
-fn check_arg_types(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom, typed_vars: &[VariableAtom], bindings: Bindings) -> () {
+fn check_arg_types(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom, typed_vars: &[VariableAtom], context: TypingContext) -> () {
     if actual.len() != expected.len() {
         types.push(AtomType::error(fn_type_atom.clone(), Atom::expr([ERROR_SYMBOL, atom.clone(), INCORRECT_NUMBER_OF_ARGUMENTS_SYMBOL])));
     } else {
-        check_arg_types_internal(space, args, actual, meta, expected, bindings, types, fn_type_atom, atom, ret_typ, actual.len(), typed_vars);
+        check_arg_types_internal(space, args, actual, meta, expected, context, types, fn_type_atom, atom, ret_typ, actual.len(), typed_vars);
     }
 }
 
-fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], bindings: Bindings, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize, typed_vars: &[VariableAtom]) -> () {
+fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], mut context: TypingContext, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize, typed_vars: &[VariableAtom]) -> () {
     log::trace!("check_arg_types: actual: {}, expected: {}",
         actual.iter().format_with(", ", |v, f| f(&format_args!("{}", v.iter().format(", ")))),
         expected.iter().format(", "));
@@ -294,13 +308,11 @@ fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomT
         ([arg, args_tail @ ..], [actual, actual_tail @ ..], [meta, meta_tail @ ..], [expected, expected_tail @ ..]) => {
             // A dependent position binds its variable to the argument itself.
             let (binder, expected) = split_binder(expected);
-            let bindings = match binder {
-                Some(binder) => match bindings.add_var_binding(binder, arg) {
-                    Ok(bindings) => bindings,
-                    Err(_) => return,
-                },
-                None => bindings,
-            };
+            if let Some(binder) = binder {
+                let Ok(bindings) = context.bindings.add_var_binding(binder, arg) else { return };
+                context.bindings = bindings;
+            }
+            let bindings = &context.bindings;
             // A meta-type asks for an atom's kind, which a variable has only
             // once it is bound: it leaves a variable argument unchecked, and
             // the variable keeps the type its other uses give it.
@@ -319,37 +331,42 @@ fn check_arg_types_internal(space: &DynSpace, args: &[Atom], actual: &[Vec<AtomT
             // An argument's typing brings the types it gave its variables, but
             // a meta-typed parameter takes its argument unevaluated, as data,
             // whose own typing constrains nothing.
-            let matches: &mut dyn Iterator<Item=Bindings> = if meta_parameter {
-                &mut std::iter::once(bindings.clone())
+            let matches: &mut dyn Iterator<Item=TypingContext> = if meta_parameter {
+                &mut std::iter::once(context.clone())
             } else if undefined_or_meta {
-                &mut unchecked_argument_bindings(space, actual, &bindings).into_iter()
+                &mut unchecked_argument_contexts(space, actual, &context).into_iter()
             } else {
                 &mut actual.into_iter()
                     .filter(|typ| typ.is_valid())
-                    .flat_map(|typ| match_types_conv(space, typ.as_atom(), expected, &bindings).into_iter()
-                        .flat_map(move |b| merge_type_contexts(space, b, typ.variables()))
-                        .filter(|b| !b.has_loops()))
+                    .flat_map(|typ| {
+                        let context = &context;
+                        match_types_conv(space, typ.as_atom(), expected, bindings).into_iter()
+                            .flat_map(move |b| context.join(space, &typ.context, b))
+                    })
             };
             let mut matches = matches.peekable();
             if matches.peek().is_none() {
                 let idx = (start_len - actual_tail.len()) as i64;
                 for typ in actual.iter().filter(|typ| typ.is_valid()) {
-                    let expected = apply_bindings_to_atom_move(expected.clone(), &bindings);
+                    let expected = apply_bindings_to_atom_move(expected.clone(), bindings);
                     // A variable's type is reported as its uses so far determine it.
-                    let actual = apply_bindings_to_atom_move(typ.as_atom().clone(), &bindings);
+                    let actual = apply_bindings_to_atom_move(typ.as_atom().clone(), bindings);
                     let error = Atom::expr([ERROR_SYMBOL, atom.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(idx)), expected, actual])]);
                     types.push(AtomType::error(fn_type_atom.clone(), error));
                 }
             } else {
-                for b in matches {
-                    check_arg_types_internal(space, args_tail, actual_tail, meta_tail, expected_tail, b, types, fn_type_atom, atom, ret_typ, start_len, typed_vars);
+                for context in matches {
+                    check_arg_types_internal(space, args_tail, actual_tail, meta_tail, expected_tail, context, types, fn_type_atom, atom, ret_typ, start_len, typed_vars);
                 }
             }
         },
         ([], [], [], []) => {
-            let typ = AtomType::application(apply_bindings_to_atom_move(ret_typ.clone(), &bindings))
-                .with_variables(resolved_variable_types(&bindings, typed_vars));
-            types.push(typ);
+            if context.check_tuple_heads(space) {
+                let typ = apply_bindings_to_atom_move(ret_typ.clone(), &context.bindings);
+                types.push(AtomType::application(typ).with_context(context.project(typed_vars)));
+            } else {
+                types.push(conflicting_tuple_type(atom));
+            }
         },
         _ => unreachable!(),
     };
@@ -381,18 +398,17 @@ fn resolved_variable_types(bindings: &Bindings, typed_vars: &[VariableAtom]) -> 
 /// The bindings an unchecked argument position passes on: the types its
 /// typings gave its variables, once for each distinct way, and the current
 /// bindings when a typing gave none or the argument has no valid typing.
-fn unchecked_argument_bindings(space: &DynSpace, actual: &[AtomType], bindings: &Bindings) -> Vec<Bindings> {
-    let mut result: Vec<Bindings> = Vec::new();
-    for typ in actual.iter().filter(|typ| typ.is_valid() && !typ.variables().is_empty()) {
-        for b in merge_type_contexts(space, bindings.clone(), typ.variables()).into_iter()
-            .filter(|b| !b.has_loops()) {
-            if !result.contains(&b) { result.push(b); }
+fn unchecked_argument_contexts(space: &DynSpace, actual: &[AtomType], context: &TypingContext) -> Vec<TypingContext> {
+    let mut result = Vec::new();
+    for typ in actual.iter().filter(|typ| typ.is_valid() && !typ.context.is_empty()) {
+        for joined in context.join(space, &typ.context, context.bindings.clone()) {
+            if !result.contains(&joined) { result.push(joined); }
         }
     }
-    let unconstrained = actual.iter().any(|typ| typ.is_valid() && typ.variables().is_empty())
+    let unconstrained = actual.iter().any(|typ| typ.is_valid() && typ.context.is_empty())
         || actual.iter().all(|typ| !typ.is_valid());
-    if unconstrained && !result.contains(bindings) {
-        result.push(bindings.clone());
+    if unconstrained && !result.contains(context) {
+        result.push(context.clone());
     }
     result
 }
@@ -460,14 +476,76 @@ fn get_args(expr: &ExpressionAtom) -> &[Atom] {
     &expr.children()[1..]
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct TypingContext {
+    bindings: Bindings,
+    // A tuple reading remains valid only while its head is data.
+    tuple_heads: Vec<Atom>,
+}
+
+impl Default for TypingContext {
+    fn default() -> Self {
+        Self { bindings: Bindings::new(), tuple_heads: Vec::new() }
+    }
+}
+
+impl TypingContext {
+    fn is_empty(&self) -> bool {
+        self.bindings.is_empty() && self.tuple_heads.is_empty()
+    }
+
+    fn join<'a>(&'a self, space: &'a DynSpace, other: &'a Self, bindings: Bindings)
+        -> impl Iterator<Item = Self> + 'a {
+        merge_type_contexts(space, bindings, &other.bindings).into_iter()
+            .filter(|bindings| !bindings.has_loops())
+            .filter_map(move |bindings| {
+                let tuple_heads = self.tuple_heads.iter().chain(&other.tuple_heads).cloned().collect();
+                let joined = Self { bindings, tuple_heads };
+                joined.check_tuple_heads(space).then_some(joined)
+            })
+    }
+
+    fn check_tuple_heads(&self, space: &DynSpace) -> bool {
+        self.permits_tuple_heads(space, &self.bindings)
+    }
+
+    fn permits_tuple_heads(&self, space: &DynSpace, bindings: &Bindings) -> bool {
+        self.tuple_heads.iter().all(|head| tuple_head_is_data(space, head, bindings))
+    }
+
+    fn project(mut self, typed_vars: &[VariableAtom]) -> Self {
+        self.tuple_heads = self.tuple_heads.iter()
+            .map(|head| instantiate_context_type(head, &self.bindings))
+            .filter(has_type_variables).collect();
+        self.bindings = resolved_variable_types(&self.bindings, typed_vars);
+        self
+    }
+}
+
+fn has_type_variables(atom: &Atom) -> bool {
+    atom.iter().any(|part| matches!(part, Atom::Variable(_)))
+}
+
+fn tuple_head_is_data(space: &DynSpace, head: &Atom, bindings: &Bindings) -> bool {
+    let resolved = instantiate_context_type(head, bindings);
+    !is_func(&resolved)
+        && (resolved == *head || !is_func(&type_normal_form(space, &resolved)))
+}
+
+fn conflicting_tuple_type(atom: &Atom) -> AtomType {
+    AtomType::error(ATOM_TYPE_UNDEFINED, conflicting_variable_types_error(atom))
+}
+
+fn conflicting_variable_types_error(atom: &Atom) -> Atom {
+    Atom::expr([ERROR_SYMBOL, atom.clone(), sym!("ConflictingVariableTypes")])
+}
+
 #[derive(Debug, Clone)]
 pub struct AtomType {
     typ: Atom,
     is_function: bool,
     info: TypeInfo,
-    /// The types this typing gives the variables of the typed atom, as
-    /// bindings of their type variables (see [variable_type]).
-    variables: Bindings,
+    context: TypingContext,
 }
 
 /// Two typings are equal when they give the same type the same way; how the
@@ -495,7 +573,7 @@ impl AtomType {
             typ: ATOM_TYPE_UNDEFINED,
             is_function: false,
             info: TypeInfo::Value,
-            variables: Bindings::new(),
+            context: TypingContext::default(),
         }
     }
 
@@ -511,7 +589,7 @@ impl AtomType {
             typ,
             is_function,
             info: TypeInfo::Value,
-            variables: Bindings::new(),
+            context: TypingContext::default(),
         }
     }
 
@@ -522,7 +600,7 @@ impl AtomType {
             typ,
             is_function,
             info: TypeInfo::Application,
-            variables: Bindings::new(),
+            context: TypingContext::default(),
         }
     }
 
@@ -535,19 +613,19 @@ impl AtomType {
             info: TypeInfo::ApplicationError {
                 error,
             },
-            variables: Bindings::new(),
+            context: TypingContext::default(),
         }
     }
 
-    fn with_variables(mut self, variables: Bindings) -> Self {
-        self.variables = variables;
+    fn with_context(mut self, context: TypingContext) -> Self {
+        self.context = context;
         self
     }
 
     /// The types given to the typed atom's variables, as bindings of their
     /// type variables.
     pub fn variables(&self) -> &Bindings {
-        &self.variables
+        &self.context.bindings
     }
 
     #[inline]
@@ -850,21 +928,31 @@ impl<'a> ExprTypeInfoBuilder<'a> {
     fn arity(&self) -> usize { self.index.len() }
 
     /// Find a context that satisfies every part of the current tuple typing.
-    fn current_variables(&self, space: &DynSpace, atom: &Atom) -> Result<Bindings, AtomType> {
-        let parts = std::iter::once(&self.op_value_types[self.index[0]])
+    fn current_context(&self, space: &DynSpace, atom: &Atom) -> Result<TypingContext, AtomType> {
+        let head = &self.op_value_types[self.index[0]];
+        let parts = std::iter::once(head)
             .chain((1..self.arity()).map(|source| &self.arg_types[source - 1][self.index[source]]));
-        let mut contexts = BindingsSet::from(Bindings::new());
+        let mut contexts: smallvec::SmallVec<[TypingContext; 1]> =
+            smallvec::smallvec![TypingContext::default()];
         for part in parts {
             if part.is_error() { return Err(part.clone()); }
-            if part.variables().is_empty() { continue; }
-            contexts = contexts.into_iter().flat_map(|context| merge_type_contexts(space, context, part.variables()))
-                .filter(|context| !context.has_loops()).collect();
-            if contexts.is_empty() {
-                let error = Atom::expr([ERROR_SYMBOL, atom.clone(), sym!("ConflictingVariableTypes")]);
-                return Err(AtomType::error(ATOM_TYPE_UNDEFINED, error));
+            if part.context.is_empty() { continue; }
+            let mut joined = smallvec::SmallVec::<[TypingContext; 1]>::new();
+            for context in contexts {
+                joined.extend(context.join(space, &part.context, context.bindings.clone()));
             }
+            contexts = joined;
+            if contexts.is_empty() { return Err(conflicting_tuple_type(atom)); }
         }
-        Ok(contexts.into_iter().next().expect("compatible tuple context"))
+        let mut contexts = contexts.into_iter();
+        if !typing_patterns() && has_type_variables(head.as_atom()) {
+            let Some(mut context) = contexts.find(|context|
+                tuple_head_is_data(space, head.as_atom(), &context.bindings))
+                else { return Err(conflicting_tuple_type(atom)); };
+            context.tuple_heads.push(head.as_atom().clone());
+            return Ok(context);
+        }
+        Ok(contexts.next().expect("compatible tuple context"))
     }
 
     fn next_value(&mut self, source: usize) -> Option<Result<AtomType, AtomType>> {
@@ -1020,7 +1108,7 @@ fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, t
         }
         let (expected, ret_typ) = get_arg_types(&fn_type);
         let fn_type_atom = fn_type.as_atom();
-        check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom, &typed_vars, Bindings::new());
+        check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom, &typed_vars, fn_type.context.clone());
     }
     // A variable head may be bound to a function: `($f $x)` is also the
     // application of `$f`, whose type is then an arrow from the arguments'
@@ -1042,7 +1130,8 @@ fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, t
         arrow.push(ret_typ.clone());
         let fn_type_atom = Atom::expr(arrow);
         if let Ok(bindings) = Bindings::new().add_var_binding(variable_type(head), fn_type_atom.clone()) {
-            check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, &expected, &ret_typ, atom, &fn_type_atom, &typed_vars, bindings);
+            let context = TypingContext { bindings, ..Default::default() };
+            check_arg_types(space, args, &arg_types, meta_arg_types.as_slice(), &mut types, &expected, &ret_typ, atom, &fn_type_atom, &typed_vars, context);
         }
     }
     log::trace!("get_application_types: function application {} types {}", atom, types.iter().format(", "));
@@ -1059,7 +1148,7 @@ pub fn head_type(space: &DynSpace, typ: AtomType) -> AtomType {
     }
     let normal = type_normal_form(space, typ.as_atom());
     if is_func(&normal) {
-        AtomType::value(normal).with_variables(typ.variables().clone())
+        AtomType::value(normal).with_context(typ.context)
     } else {
         typ
     }
@@ -1197,9 +1286,20 @@ fn equation_types(space: &DynSpace, atom: &Atom, pattern: &Atom, body: &Atom, eq
             let Ok(body_context) = bind_types(body_variable_types.clone()) else { continue };
             let actual = held.hold(body_type.as_atom());
             let contexts: Vec<Bindings> = merge_type_contexts(space, fixed.clone(), &body_context).into_iter().collect();
-            if contexts.iter().any(|bindings| !match_types_conv(space, &actual, &expected, bindings).is_empty()) {
+            let mut tuple_conflict = false;
+            if contexts.iter().flat_map(|bindings| match_types_conv(space, &actual, &expected, bindings))
+                .any(|bindings| {
+                    let permit = body_type.context.tuple_heads.iter()
+                        .all(|head| tuple_head_is_data(space, &held.hold(head), &bindings));
+                    tuple_conflict |= !permit;
+                    permit
+                }) {
                 checked = true;
                 break;
+            }
+            if tuple_conflict {
+                mismatches.push(conflicting_variable_types_error(atom));
+                continue;
             }
             // Show a variable the body uses at another type than the pattern
             // gives it, or else the two sides' types.
@@ -1262,30 +1362,41 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
     let body_types = term_types(space, body);
     let mut types = Vec::new();
     let mut mismatch = None;
+    let mut tuple_conflict = false;
     for value_type in value_types.iter().filter(|typ| typ.is_valid()) {
         for pattern_type in pattern_types.iter().filter(|typ| typ.is_valid()) {
-            let bound: Vec<Bindings> = merge_type_contexts(space, value_type.variables().clone(),
-                pattern_type.variables()).into_iter()
-                .flat_map(|b| match_types_conv(space, pattern_type.as_atom(), value_type.as_atom(), &b))
-                .collect();
+            let bound = value_type.context.join(space, &pattern_type.context, value_type.variables().clone())
+                .flat_map(|context| {
+                    match_types_conv(space, pattern_type.as_atom(), value_type.as_atom(), &context.bindings)
+                        .into_iter().filter_map(move |bindings| {
+                            let bound = TypingContext { bindings, tuple_heads: context.tuple_heads.clone() };
+                            bound.check_tuple_heads(space).then_some(bound)
+                        })
+                }).collect::<Vec<_>>();
             if bound.is_empty() {
                 mismatch.get_or_insert_with(|| (1, pattern_type.as_atom().clone(), value_type.as_atom().clone()));
             }
-            for b in bound {
+            for context in bound {
+                let b = &context.bindings;
                 for body_type in body_types.iter().filter(|typ| typ.is_valid()) {
-                    let merged: Vec<Bindings> = merge_type_contexts(space, b.clone(), body_type.variables()).into_iter()
-                        .filter(|b| !b.has_loops()).collect();
+                    let merged: Vec<_> = context.join(space, &body_type.context, b.clone()).collect();
                     if merged.is_empty() && mismatch.is_none() {
                         // Report a pattern variable the body uses at another type.
                         mismatch = conflicting_variable_type(space,
                             &distinct_variables(pattern).iter().map(variable_type).collect::<Vec<_>>(),
-                            &b, body_type.variables(), &b, Atom::clone)
+                            b, body_type.variables(), b, Atom::clone)
                             .map(|(from_value, in_body)| (3, from_value, in_body));
+                        tuple_conflict |= !context.tuple_heads.is_empty() || !body_type.context.tuple_heads.is_empty();
                     }
-                    for b in merged {
-                        let typ = replace_variables(&apply_bindings_to_atom_move(body_type.as_atom().clone(), &b), &pattern_values);
-                        let typ = AtomType::application(typ).with_variables(resolved_variable_types(&b, &typed_vars));
-                        if !types.contains(&typ) { types.push(typ); }
+                    for context in merged {
+                        let typ = replace_variables(&apply_bindings_to_atom_move(body_type.as_atom().clone(), &context.bindings), &pattern_values);
+                        let context = context.project(&typed_vars);
+                        let typ = AtomType::application(typ).with_context(context);
+                        if !types.iter().any(|other: &AtomType| *other == typ &&
+                            ((other.context.tuple_heads.is_empty() && typ.context.tuple_heads.is_empty())
+                             || other.context == typ.context)) {
+                            types.push(typ);
+                        }
                     }
                 }
             }
@@ -1299,6 +1410,7 @@ fn let_types(space: &DynSpace, atom: &Atom, pattern: &Atom, value: &Atom, body: 
     match mismatch {
         Some((index, expected, actual)) if errors.is_empty() => vec![AtomType::error(ATOM_TYPE_UNDEFINED,
             Atom::expr([ERROR_SYMBOL, atom.clone(), Atom::expr([BAD_ARG_TYPE_SYMBOL, Atom::gnd(Number::Integer(index)), expected, actual])]))],
+        None if errors.is_empty() && tuple_conflict => vec![conflicting_tuple_type(atom)],
         _ => errors,
     }
 }
@@ -1321,6 +1433,7 @@ struct ExpressionTypes<'a> {
     expr: ExpressionAtom,
     type_info: Option<ExprTypeInfoBuilder<'a>>,
     prefix: Vec<Atom>,
+    tuple_contexts: Vec<(usize, TypingContext)>,
     stage: ExpressionTypeStage<'a>,
     tuple_failure: Option<AtomType>,
     yielded_any: bool,
@@ -1335,6 +1448,7 @@ impl<'a> ExpressionTypes<'a> {
             expr: expr.clone(),
             type_info: Some(ExprTypeInfoBuilder::new(space, expr)),
             prefix: vec![],
+            tuple_contexts: vec![],
             stage: ExpressionTypeStage::Tuples,
             tuple_failure: None,
             yielded_any: false,
@@ -1365,20 +1479,24 @@ impl Iterator for ExpressionTypes<'_> {
                     match self.type_info.as_mut().expect("expression type info").next_tuple() {
                         Some(Ok(typ)) => {
                             self.stage = ExpressionTypeStage::Tuples;
-                            let variables = match self.type_info.as_ref().expect("expression type info")
-                                .current_variables(self.space, &self.atom) {
-                                Ok(variables) => variables,
+                            let context = match self.type_info.as_ref().expect("expression type info")
+                                .current_context(self.space, &self.atom) {
+                                Ok(context) => context,
                                 Err(error) => {
                                     self.tuple_failure.get_or_insert(error);
                                     continue;
                                 },
                             };
-                            let typ = apply_bindings_to_atom_move(typ, &variables);
-                            self.prefix.push(typ.clone());
+                            let typ = apply_bindings_to_atom_move(typ, &context.bindings);
                             self.yielded_any = true;
                             let typed_vars: Vec<VariableAtom> = self.atom.iter().filter_type::<&VariableAtom>()
         .map(variable_type).unique().collect();
-                            return Some(AtomType::value(typ).with_variables(resolved_variable_types(&variables, &typed_vars)));
+                            let context = context.project(&typed_vars);
+                            if !context.tuple_heads.is_empty() {
+                                self.tuple_contexts.push((self.prefix.len(), context.clone()));
+                            }
+                            self.prefix.push(typ.clone());
+                            return Some(AtomType::value(typ).with_context(context));
                         },
                         Some(Err(error)) => return Some(self.terminal(error)),
                         None => {
@@ -1401,6 +1519,7 @@ impl Iterator for ExpressionTypes<'_> {
                             let seed_count = seeds.len();
                             let mut reseeded = TypeClosure::new(self.space, seeds);
                             reseeded.yielded = seed_count;
+                            reseeded.tuple_contexts = std::mem::take(&mut self.tuple_contexts);
                             self.stage = ExpressionTypeStage::Reseeded(reseeded);
                         },
                     }
@@ -1408,9 +1527,13 @@ impl Iterator for ExpressionTypes<'_> {
                 ExpressionTypeStage::Reseeded(mut closure) => {
                     match closure.next() {
                         Some(Ok(typ)) => {
+                            let mut typ = AtomType::value(typ);
+                            if let Some(context) = closure.tuple_context(closure.yielded - 1) {
+                                typ = typ.with_context(context.clone());
+                            }
                             self.stage = ExpressionTypeStage::Reseeded(closure);
                             self.yielded_any = true;
-                            return Some(AtomType::value(typ));
+                            return Some(typ);
                         },
                         Some(Err(depth)) => return Some(self.search_limit(depth)),
                         None => {
@@ -2721,6 +2844,45 @@ mod tests {
         let space = metta_space("(: ($a $a) Same)");
         assert!(!get_atom_types(&space, &atom("($u $v)")).contains(&typ!(Same)));
         assert!(get_atom_types(&space, &atom("($u $u)")).contains(&typ!(Same)));
+    }
+
+    #[test]
+    fn a_known_callable_head_cannot_type_an_application_as_a_tuple() {
+        let space = metta_space("
+            (: = (-> $t $t %Undefined%))
+            (: Z Nat)
+            (: identity (-> Nat Nat))
+            (: tag Data)
+            (: use-fn (-> (-> Nat Nat) Nat))
+            (: use-data (-> Data (Data Nat)))
+            (: bad (-> (-> Nat Nat) ((-> Nat Nat) Nat)))
+            (: bad-nested (-> (-> Nat Nat) (((-> Nat Nat) Nat) Nat)))
+            (: demand-tuple (-> ((-> Nat Nat) Nat) (-> Nat Nat) Done))
+            (: alias-id (Endo Nat))
+            (= (Endo $t) (-> $t $t))
+        ");
+        let types = |text: &str| get_atom_types(&space, &atom(text));
+        let valid = |text: &str| types(text).iter().any(AtomType::is_valid);
+        assert!(valid("(= (use-fn $f) ($f Z))"));
+        assert!(valid("(= (use-data $f) ($f Z))"));
+        assert!(!valid("(= (bad $f) ($f Z))"));
+        assert!(!valid("(= (bad-nested $f) (($f Z) Z))"));
+        assert!(!valid("(demand-tuple ($f Z) $f)"));
+        assert_eq!(types("(let $f identity ($f Z))"), vec![typ_app!(Nat)]);
+        assert_eq!(types("(let $f alias-id ($f Z))"), vec![typ_app!(Nat)]);
+        assert_eq!(types("(let $f tag ($f Z))"), vec![typ_app!((Data Nat))]);
+    }
+
+    #[test]
+    fn a_tuple_supertype_does_not_make_its_head_callable() {
+        let space = metta_space("
+            (: Z Nat)
+            (:< ((-> Nat Nat) Nat) Impossible)
+            (:< ($head Nat) GeneralPair)
+        ");
+        let types = get_atom_types(&space, &atom("($f Z)"));
+        assert!(!types.contains(&typ!(Impossible)));
+        assert!(types.contains(&typ!(GeneralPair)));
     }
 
     #[test]
