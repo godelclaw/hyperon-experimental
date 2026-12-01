@@ -10,16 +10,25 @@ use num_traits::{FromPrimitive, Signed, ToPrimitive};
 
 pub const ATOM_TYPE_NUMBER : Atom = sym!("Number");
 
-#[derive(Clone, Debug)]
+/// The inline representation of machine integers and floats. Use
+/// [NumberValue] for operands that may include integers beyond i64.
+#[derive(Clone, Copy, Debug)]
 pub enum Number {
     Integer(i64),
     Float(f64),
-    BigInt(LargeInteger),
 }
 
 /// An exact integer outside the i64 range. Cloning a number shares its digits.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LargeInteger(Arc<BigInt>);
+
+/// A numeric operand or result. Ground it with `Atom::from` so small numbers
+/// and wide integers retain separate storage and share MeTTa's Number type.
+#[derive(Clone, Debug)]
+pub enum NumberValue {
+    Small(Number),
+    BigInt(LargeInteger),
+}
 
 impl AsRef<BigInt> for LargeInteger {
     fn as_ref(&self) -> &BigInt {
@@ -40,11 +49,26 @@ impl PartialOrd<Self> for Number {
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
             (Self::Integer(a), Self::Float(b)) => compare_integer_float(*a, *b),
             (Self::Float(a), Self::Integer(b)) => compare_integer_float(*b, *a).map(Ordering::reverse),
+        }
+    }
+}
+
+impl PartialEq for NumberValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.partial_cmp(other) == Some(Ordering::Equal)
+    }
+}
+
+impl PartialOrd for NumberValue {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Small(a), Self::Small(b)) => a.partial_cmp(b),
             (Self::BigInt(a), Self::BigInt(b)) => Some(a.as_ref().cmp(b.as_ref())),
-            (Self::BigInt(a), Self::Integer(_)) => Some(a.cmp_small()),
-            (Self::Integer(_), Self::BigInt(b)) => Some(b.cmp_small().reverse()),
-            (Self::BigInt(a), Self::Float(b)) => compare_bigint_float(a, *b),
-            (Self::Float(a), Self::BigInt(b)) => compare_bigint_float(b, *a).map(Ordering::reverse),
+            (Self::BigInt(a), Self::Small(Number::Integer(_))) => Some(a.cmp_small()),
+            (Self::Small(Number::Integer(_)), Self::BigInt(b)) => Some(b.cmp_small().reverse()),
+            (Self::BigInt(a), Self::Small(Number::Float(b))) => compare_bigint_float(a, *b),
+            (Self::Small(Number::Float(a)), Self::BigInt(b)) =>
+                compare_bigint_float(b, *a).map(Ordering::reverse),
         }
     }
 }
@@ -98,8 +122,6 @@ impl Into<i64> for Number {
         match self {
             Number::Integer(n) => n,
             Number::Float(n) => n as i64,
-            Number::BigInt(n) if n.as_ref().is_negative() => i64::MIN,
-            Number::BigInt(_) => i64::MAX,
         }
     }
 }
@@ -109,7 +131,15 @@ impl Into<f64> for Number {
         match self {
             Number::Integer(n) => n as f64,
             Number::Float(n) => n,
-            Number::BigInt(n) => n.as_ref().to_f64().unwrap_or_else(||
+        }
+    }
+}
+
+impl From<NumberValue> for f64 {
+    fn from(value: NumberValue) -> Self {
+        match value {
+            NumberValue::Small(n) => n.into(),
+            NumberValue::BigInt(n) => n.as_ref().to_f64().unwrap_or_else(||
                 if n.as_ref().is_negative() { f64::NEG_INFINITY } else { f64::INFINITY }),
         }
     }
@@ -125,35 +155,89 @@ impl TryFrom<&Atom> for Number {
 impl TryFrom<&dyn GroundedAtom> for Number {
     type Error = &'static str;
     fn try_from(value: &dyn GroundedAtom) -> Result<Self, Self::Error> {
-        match value.as_any_ref().downcast_ref::<Self>() {
-            Some(number) => Ok(number.clone()),
-            None => NumberSerializer::convert(value),
+        match NumberValue::try_from(value)? {
+            NumberValue::Small(number) => Ok(number),
+            NumberValue::BigInt(_) => Err("Integer is outside the i64 range"),
         }
     }
 }
 
-impl From<BigInt> for Number {
+impl TryFrom<&Atom> for NumberValue {
+    type Error = &'static str;
+    fn try_from(value: &Atom) -> Result<Self, Self::Error> {
+        std::convert::TryInto::<&dyn GroundedAtom>::try_into(value).and_then(Self::try_from)
+    }
+}
+
+impl TryFrom<&dyn GroundedAtom> for NumberValue {
+    type Error = &'static str;
+    fn try_from(value: &dyn GroundedAtom) -> Result<Self, Self::Error> {
+        if let Some(number) = value.downcast_ref::<Number>() {
+            Ok(Self::Small(*number))
+        } else if let Some(integer) = value.downcast_ref::<LargeInteger>() {
+            Ok(Self::BigInt(integer.clone()))
+        } else {
+            NumberSerializer::convert(value)
+        }
+    }
+}
+
+impl From<BigInt> for NumberValue {
     fn from(value: BigInt) -> Self {
         match value.to_i64() {
-            Some(small) => Self::Integer(small),
+            Some(small) => Self::Small(Number::Integer(small)),
             None => Self::BigInt(LargeInteger(Arc::new(value))),
         }
     }
 }
 
-impl From<u64> for Number {
+impl From<u64> for NumberValue {
     fn from(value: u64) -> Self {
         match i64::try_from(value) {
-            Ok(small) => Self::Integer(small),
+            Ok(small) => Self::Small(Number::Integer(small)),
             Err(_) => BigInt::from(value).into(),
+        }
+    }
+}
+
+impl From<NumberValue> for Atom {
+    fn from(value: NumberValue) -> Self {
+        match value {
+            NumberValue::Small(number) => Atom::gnd(number),
+            NumberValue::BigInt(integer) => Atom::gnd(integer),
         }
     }
 }
 
 impl Number {
     pub fn from_int_str(num: &str) -> Result<Self, String> {
+        num.parse::<i64>().map(Self::Integer)
+            .map_err(|error| format!("Could not parse integer: '{num}', {error}"))
+    }
+
+    pub fn from_float_str(num: &str) -> Result<Self, String> {
+        let n = num.parse::<f64>().map_err(|e| format!("Could not parse float: '{num}', {e}"))?;
+        Ok(Self::Float(n))
+    }
+
+    /// Promote both operands to float if either is floating point.
+    pub fn promote(a: Number, b: Number) -> (Number, Number) {
+        if matches!(a, Self::Float(_)) || matches!(b, Self::Float(_)) {
+            (Self::Float(a.into()), Self::Float(b.into()))
+        } else {
+            (a, b)
+        }
+    }
+
+    pub fn from_atom(atom: &Atom) -> Option<Self> {
+        Number::try_from(atom).ok()
+    }
+}
+
+impl NumberValue {
+    pub fn from_int_str(num: &str) -> Result<Self, String> {
         match num.parse::<i64>() {
-            Ok(n) => Ok(Self::Integer(n)),
+            Ok(n) => Ok(Self::Small(Number::Integer(n))),
             Err(error) => {
                 if matches!(error.kind(), IntErrorKind::PosOverflow | IntErrorKind::NegOverflow) {
                     // BigInt's parser also accepts underscores. Preserve the integer grammar.
@@ -169,31 +253,19 @@ impl Number {
         }
     }
 
-    pub fn from_float_str(num: &str) -> Result<Self, String> {
-        let n = num.parse::<f64>().map_err(|e| format!("Could not parse float: '{num}', {e}"))?;
-        Ok(Self::Float(n))
-    }
-
-    /// Promote both operands to float if either is floating point.
-    /// Integral operands retain their exact representations.
-    pub fn promote(a: Number, b: Number) -> (Number, Number) {
-        if matches!(a, Self::Float(_)) || matches!(b, Self::Float(_)) {
-            (Self::Float(a.into()), Self::Float(b.into()))
-        } else {
-            (a, b)
-        }
-    }
-
     pub fn from_atom(atom: &Atom) -> Option<Self> {
-        Number::try_from(atom).ok()
+        Self::try_from(atom).ok()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Self::Small(Number::Float(_)))
     }
 
     /// Convert to a machine integer, with the existing float-to-i64 cast.
     /// Exact integers outside the machine range are rejected.
     pub fn to_i64(&self) -> Option<i64> {
         match self {
-            Self::Integer(n) => Some(*n),
-            Self::Float(n) => Some(*n as i64),
+            Self::Small(n) => Some((*n).into()),
             Self::BigInt(_) => None,
         }
     }
@@ -201,8 +273,8 @@ impl Number {
     /// View an exact integer without copying the digits of a wide value.
     pub fn as_bigint(&self) -> Option<Cow<'_, BigInt>> {
         match self {
-            Self::Integer(n) => Some(Cow::Owned((*n).into())),
-            Self::Float(_) => None,
+            Self::Small(Number::Integer(n)) => Some(Cow::Owned((*n).into())),
+            Self::Small(Number::Float(_)) => None,
             Self::BigInt(n) => Some(Cow::Borrowed(n.as_ref())),
         }
     }
@@ -211,7 +283,7 @@ impl Number {
     pub fn from_integral_float(value: f64) -> Option<Self> {
         if value.fract() != 0.0 { return None; }
         if (-I64_END..I64_END).contains(&value) {
-            Some(Self::Integer(value as i64))
+            Some(Self::Small(Number::Integer(value as i64)))
         } else {
             BigInt::from_f64(value).map(Self::from)
         }
@@ -219,13 +291,13 @@ impl Number {
 
     pub fn abs(self) -> Self {
         match self {
-            Self::Integer(n) => match n.checked_abs() {
-                Some(n) => Self::Integer(n),
+            Self::Small(Number::Integer(n)) => match n.checked_abs() {
+                Some(n) => Self::Small(Number::Integer(n)),
                 None => BigInt::from(n).abs().into(),
             },
             Self::BigInt(n) if n.as_ref().is_negative() => n.as_ref().abs().into(),
             Self::BigInt(_) => self,
-            Self::Float(n) => Self::Float(n.abs()),
+            Self::Small(Number::Float(n)) => Self::Small(Number::Float(n.abs())),
         }
     }
 }
@@ -235,7 +307,6 @@ impl Display for Number {
         match self {
             Self::Integer(n) => write!(f, "{}", n),
             Self::Float(n) => write!(f, "{:?}", n),
-            Self::BigInt(n) => Display::fmt(n.as_ref(), f),
         }
     }
 }
@@ -249,23 +320,47 @@ impl Grounded for Number {
         match self {
             &Self::Integer(n) => serializer.serialize_i64(n),
             &Self::Float(n) => serializer.serialize_f64(n),
-            Self::BigInt(n) => serializer.serialize_bigint(n.as_ref()),
+        }
+    }
+}
+
+impl Display for LargeInteger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self.as_ref(), f)
+    }
+}
+
+impl Grounded for LargeInteger {
+    fn type_(&self) -> Atom {
+        ATOM_TYPE_NUMBER
+    }
+
+    fn serialize(&self, serializer: &mut dyn serial::Serializer) -> serial::Result {
+        serializer.serialize_bigint(self.as_ref())
+    }
+}
+
+impl Display for NumberValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Small(number) => Display::fmt(number, f),
+            Self::BigInt(integer) => Display::fmt(integer, f),
         }
     }
 }
 
 #[derive(Default)]
 struct NumberSerializer {
-    value: Option<Number>,
+    value: Option<NumberValue>,
 }
 
 impl serial::Serializer for NumberSerializer {
     fn serialize_i64(&mut self, v: i64) -> serial::Result {
-        self.value = Some(Number::Integer(v));
+        self.value = Some(NumberValue::Small(Number::Integer(v)));
         Ok(())
     }
     fn serialize_f64(&mut self, v: f64) -> serial::Result {
-        self.value = Some(Number::Float(v));
+        self.value = Some(NumberValue::Small(Number::Float(v)));
         Ok(())
     }
     fn serialize_bigint(&mut self, v: &BigInt) -> serial::Result {
@@ -274,12 +369,12 @@ impl serial::Serializer for NumberSerializer {
     }
 }
 
-impl ConvertingSerializer<Number> for NumberSerializer {
+impl ConvertingSerializer<NumberValue> for NumberSerializer {
     fn check_type(gnd: &dyn GroundedAtom) -> bool {
         gnd.type_() == ATOM_TYPE_NUMBER
     }
 
-    fn into_type(self) -> Option<Number> {
+    fn into_type(self) -> Option<NumberValue> {
         self.value
     }
 }
@@ -300,34 +395,50 @@ mod tests {
 
     #[test]
     fn integer_literals_use_a_canonical_representation() {
-        assert!(matches!(Number::from_int_str("-9223372036854775808").unwrap(),
-                         Number::Integer(i64::MIN)));
-        assert!(matches!(Number::from_int_str("+0009223372036854775807").unwrap(),
-                         Number::Integer(i64::MAX)));
+        assert!(matches!(NumberValue::from_int_str("-9223372036854775808").unwrap(),
+                         NumberValue::Small(Number::Integer(i64::MIN))));
+        assert!(matches!(NumberValue::from_int_str("+0009223372036854775807").unwrap(),
+                         NumberValue::Small(Number::Integer(i64::MAX))));
         for text in ["9223372036854775808", "-9223372036854775809", "340282366920938463463374607431768211456"] {
-            let number = Number::from_int_str(text).unwrap();
-            assert!(matches!(number, Number::BigInt(_)));
+            let number = NumberValue::from_int_str(text).unwrap();
+            assert!(matches!(number, NumberValue::BigInt(_)));
             assert_eq!(number.to_string(), text);
         }
-        assert!(Number::from_int_str("9223372036854775808_0").is_err());
-        assert!(Number::from_int_str("9223372036854775808.0").is_err());
-        assert!(Number::from_int_str("--9223372036854775808").is_err());
-        assert!(matches!(Number::from(BigInt::from(42)), Number::Integer(42)));
+        assert!(NumberValue::from_int_str("9223372036854775808_0").is_err());
+        assert!(NumberValue::from_int_str("9223372036854775808.0").is_err());
+        assert!(NumberValue::from_int_str("--9223372036854775808").is_err());
+        assert!(matches!(NumberValue::from(BigInt::from(42)),
+                         NumberValue::Small(Number::Integer(42))));
+    }
+
+    #[test]
+    fn small_and_wide_numbers_ground_separately() {
+        assert!(!std::mem::needs_drop::<Number>());
+        let small = Atom::from(NumberValue::from(BigInt::from(42)));
+        assert_eq!(small.as_gnd::<Number>(), Some(&Number::Integer(42)));
+
+        let wide = Atom::from(NumberValue::from_int_str("9223372036854775808").unwrap());
+        let float = Atom::gnd(Number::Float(I64_END));
+        assert!(wide.as_gnd::<LargeInteger>().is_some());
+        assert!(wide.as_gnd::<Number>().is_none());
+        assert_eq!(wide.clone(), float);
+        assert_eq!(float, wide);
     }
 
     #[test]
     fn wide_integer_comparison_uses_the_floats_exact_value() {
-        let boundary = Number::from_int_str("9223372036854775808").unwrap();
-        let neighbor = Number::from_int_str("9223372036854775809").unwrap();
-        assert_eq!(boundary, Number::Float(I64_END));
-        assert!(neighbor > Number::Float(I64_END));
-        assert!(Number::Integer(i64::MAX) < boundary);
-        assert!(Number::from_int_str("-9223372036854775809").unwrap() < Number::Float(-I64_END));
-        assert!(neighbor < Number::Float(f64::INFINITY));
-        assert_eq!(neighbor.partial_cmp(&Number::Float(f64::NAN)), None);
+        let float = |f| NumberValue::Small(Number::Float(f));
+        let boundary = NumberValue::from_int_str("9223372036854775808").unwrap();
+        let neighbor = NumberValue::from_int_str("9223372036854775809").unwrap();
+        assert_eq!(boundary, float(I64_END));
+        assert!(neighbor > float(I64_END));
+        assert!(NumberValue::Small(Number::Integer(i64::MAX)) < boundary);
+        assert!(NumberValue::from_int_str("-9223372036854775809").unwrap() < float(-I64_END));
+        assert!(neighbor < float(f64::INFINITY));
+        assert_eq!(neighbor.partial_cmp(&float(f64::NAN)), None);
         let large: BigInt = BigInt::from(1u8) << 200usize;
-        assert_eq!(Number::from(large.clone()), Number::Float(2.0_f64.powi(200)));
-        assert!(Number::from(large + 1u8) > Number::Float(2.0_f64.powi(200)));
+        assert_eq!(NumberValue::from(large.clone()), float(2.0_f64.powi(200)));
+        assert!(NumberValue::from(large + 1u8) > float(2.0_f64.powi(200)));
     }
 
     #[test]

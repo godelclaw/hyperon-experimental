@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 
 use hyperon_atom::matcher::{Bindings, BindingsSet};
 use hyperon_atom::gnd::bool::Bool;
-use hyperon_atom::gnd::number::Number;
+use hyperon_atom::gnd::number::{Number, NumberValue};
 
 // =-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // Atom Interface
@@ -298,7 +298,7 @@ pub extern "C" fn atom_int(n: i64) -> atom_t {
 #[no_mangle]
 pub unsafe extern "C" fn atom_int_from_bytes(bytes: *const u8, len: usize) -> atom_t {
     bigint_from_c_bytes(bytes, len)
-        .map_or_else(atom_t::null, |value| Atom::gnd(Number::from(value)).into())
+        .map_or_else(atom_t::null, |value| Atom::from(NumberValue::from(value)).into())
 }
 
 /// Creates an integer Number from a signed ASCII decimal string.
@@ -308,8 +308,8 @@ pub unsafe extern "C" fn atom_int_from_bytes(bytes: *const u8, len: usize) -> at
 pub unsafe extern "C" fn atom_int_from_str(decimal: *const c_char) -> atom_t {
     if decimal.is_null() { return atom_t::null(); }
     std::ffi::CStr::from_ptr(decimal).to_str().ok()
-        .and_then(|text| Number::from_int_str(text).ok())
-        .map_or_else(atom_t::null, |value| Atom::gnd(value).into())
+        .and_then(|text| NumberValue::from_int_str(text).ok())
+        .map_or_else(atom_t::null, |value| Atom::from(value).into())
 }
 
 /// @ingroup atom_group

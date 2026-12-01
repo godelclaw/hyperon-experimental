@@ -153,27 +153,25 @@ fn numeric_extreme(expr: &ExpressionAtom, order: std::cmp::Ordering,
                     float_op: fn(f64, f64) -> f64, identity: f64)
                     -> Result<Vec<Atom>, ExecError> {
     let mut numbers = expr.children().iter().map(|atom| {
-        Number::from_atom(atom).ok_or_else(||
+        NumberValue::from_atom(atom).ok_or_else(||
             ExecError::from(format!("Only numbers are allowed in expression: {expr}")))
     });
     let mut best = numbers.next().ok_or("Empty expression")??;
-    if matches!(best, Number::Float(n) if n.is_nan()) {
-        best = Number::Float(identity);
+    if matches!(best, NumberValue::Small(Number::Float(n)) if n.is_nan()) {
+        best = NumberValue::Small(Number::Float(identity));
     }
-    let mut wide = matches!(best, Number::BigInt(_));
+    let mut wide = matches!(best, NumberValue::BigInt(_));
     for next in numbers {
         let next = next?;
-        wide |= matches!(next, Number::BigInt(_));
-        if matches!(best, Number::Float(_)) || matches!(next, Number::Float(_)) {
-            best = Number::Float(float_op(best.into(), next.into()));
+        wide |= matches!(next, NumberValue::BigInt(_));
+        if best.is_float() || next.is_float() {
+            best = NumberValue::Small(Number::Float(float_op(best.into(), next.into())));
         } else if next.partial_cmp(&best) == Some(order) {
             best = next;
         }
     }
-    if !wide {
-        best = Number::Float(best.into());
-    }
-    Ok(vec![Atom::gnd(best)])
+    let result = if wide { Atom::from(best) } else { Atom::gnd(Number::Float(best.into())) };
+    Ok(vec![result])
 }
 
 #[derive(Clone, Debug)]
@@ -219,7 +217,7 @@ impl CustomExecute for IndexAtomOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("index-atom expects two arguments: expression and atom");
         let children = TryInto::<&ExpressionAtom>::try_into(args.get(0).ok_or_else(arg_error)?)?.children();
-        let index = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let index = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         let index = index.to_i64().and_then(|n| usize::try_from(n).ok());
         match index.and_then(|n| children.get(n)) {
             Some(atom) => Ok(vec![atom.clone()]),

@@ -99,7 +99,8 @@ pub fn gnd_eq(a: &dyn GroundedAtom, b: &dyn GroundedAtom) -> bool {
     if a.type_() == ATOM_TYPE_STRING {
         Str::try_from(a).unwrap() == Str::try_from(b).unwrap()
     } else if a.type_() == ATOM_TYPE_NUMBER {
-        Number::try_from(a).unwrap() == Number::try_from(b).unwrap()
+        matches!((NumberValue::try_from(a), NumberValue::try_from(b)),
+                 (Ok(a), Ok(b)) if a == b)
     } else if a.type_() == ATOM_TYPE_BOOL {
         Bool::try_from(a).unwrap() == Bool::try_from(b).unwrap()
     } else {

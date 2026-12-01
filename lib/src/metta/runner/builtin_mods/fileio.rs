@@ -12,7 +12,7 @@ use crate::space::grounding::GroundingSpace;
 use crate::metta::text::SExprParser;
 use crate::metta::runner::{ModuleLoader, RunContext, DynSpace, Metta, MettaMod};
 use hyperon_atom::gnd::*;
-use hyperon_atom::gnd::number::{Number, ATOM_TYPE_NUMBER};
+use hyperon_atom::gnd::number::{NumberValue, ATOM_TYPE_NUMBER};
 
 pub static FILEIO_METTA: &'static str = include_str!("fileio.metta");
 pub const ATOM_TYPE_FILE_HANDLE: Atom = sym!("FileHandle");
@@ -187,7 +187,7 @@ fn file_seek(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("file-seek! expects filehandle and start byte (number) as an arguments");
     let filehandle = args.get(0).ok_or_else(arg_error)?.into();
     let filehandle = Atom::as_gnd::<FileHandle>(filehandle).ok_or("file-seek! expects filehandle and start byte (number) as an arguments")?;
-    let seek_from = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?
+    let seek_from = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
         .to_i64().ok_or("file-seek! offset is outside the i64 range")?;
     let _ = filehandle.seek(SeekFrom::Start(seek_from as u64));
     unit_result()
@@ -197,7 +197,7 @@ fn file_read_exact(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("file-read-exact! expects filehandle and number of bytes to read (number) as an arguments");
     let filehandle = args.get(0).ok_or_else(arg_error)?.into();
     let filehandle = Atom::as_gnd::<FileHandle>(filehandle).ok_or("file-read-exact! expects filehandle and number of bytes to read (number) as an arguments")?;
-    let num_of_bytes = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?
+    let num_of_bytes = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?
         .to_i64().and_then(|n| usize::try_from(n).ok())
         .ok_or("file-read-exact! byte count is out of range")?;
 
@@ -216,7 +216,7 @@ fn file_get_size(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let filehandle = Atom::as_gnd::<FileHandle>(filehandle).ok_or("file-get-size! expects filehandle as an argument")?;
 
     let res = filehandle.get_size();
-    Ok(vec![Atom::gnd(Number::from(res?))])
+    Ok(vec![Atom::from(NumberValue::from(res?))])
 }
 
 

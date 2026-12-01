@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use hyperon_space::ATOM_TYPE_SPACE;
 use crate::metta::runner::DynSpace;
 use hyperon_atom::gnd::bool::*;
-use hyperon_atom::gnd::number::{Number, ATOM_TYPE_NUMBER};
+use hyperon_atom::gnd::number::{Number, NumberValue, ATOM_TYPE_NUMBER};
 use std::io::Write;
 
 pub static JSON_METTA: &'static str = include_str!("json.metta");
@@ -148,13 +148,13 @@ fn encode_atom<W: Write>(writer: &mut W, input: &Atom) -> Result<(), JSONError> 
         Atom::Grounded(gnd) => {
             let typ = gnd.type_();
             if typ == ATOM_TYPE_NUMBER {
-                let val = Number::from_atom(input).unwrap();
+                let val = NumberValue::from_atom(input).unwrap();
                 match val {
-                    Number::Integer(i) => serde_json::to_writer(writer, &i)
+                    NumberValue::Small(Number::Integer(i)) => serde_json::to_writer(writer, &i)
                         .map_err(|err| JSONError::Runtime(format!("Encode integer failed: {}", err))),
-                    Number::Float(f) => serde_json::to_writer(writer, &f)
+                    NumberValue::Small(Number::Float(f)) => serde_json::to_writer(writer, &f)
                         .map_err(|err| JSONError::Runtime(format!("Encode float failed: {}", err))),
-                    Number::BigInt(i) => Ok(write!(writer, "{}", i.as_ref())?),
+                    NumberValue::BigInt(i) => Ok(write!(writer, "{}", i.as_ref())?),
                 }
             } else if typ == ATOM_TYPE_SPACE {
                 encode_dictspace(writer, &input)
@@ -252,7 +252,7 @@ fn decode_value(value: &RawValue, depth: u8) -> Result<Atom, ExecError> {
                 serde_json::from_str::<f64>(text).map(|float| Atom::gnd(Number::Float(float)))
                     .map_err(json_decode_error)
             } else {
-                Number::from_int_str(text).map(Atom::gnd).map_err(ExecError::from)
+                NumberValue::from_int_str(text).map(Atom::from).map_err(ExecError::from)
             }
         },
     }

@@ -3,7 +3,7 @@ use hyperon_atom::serial::NullSerializer;
 use hyperon_common::collections::write_mapping;
 
 use bimap::BiMap;
-use hyperon_atom::gnd::number::Number;
+use hyperon_atom::gnd::number::{Number, NumberValue};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 use std::collections::HashMap;
@@ -206,9 +206,9 @@ impl serial::Serializer for EqualityHasher {
         }
     }
     fn serialize_f64(&mut self, v: f64) -> serial::Result {
-        match Number::from_integral_float(v) {
-            Some(Number::Integer(n)) => self.serialize_i64(n),
-            Some(Number::BigInt(n)) => self.0.serialize_bigint(n.as_ref()),
+        match NumberValue::from_integral_float(v) {
+            Some(NumberValue::Small(Number::Integer(n))) => self.serialize_i64(n),
+            Some(NumberValue::BigInt(n)) => self.0.serialize_bigint(n.as_ref()),
             _ => self.0.serialize_f64(v),
         }
     }
@@ -288,8 +288,8 @@ mod test {
     fn wide_integers_and_equal_floats_share_a_hash_key() {
         let mut storage = AtomStorage::new();
         let number = BigInt::from(1u8) << 200usize;
-        let integer = Atom::gnd(Number::from(number.clone()));
-        let neighbor = Atom::gnd(Number::from(number + 1u8));
+        let integer = Atom::from(NumberValue::from(number.clone()));
+        let neighbor = Atom::from(NumberValue::from(number + 1u8));
         let float = Atom::gnd(Number::Float(2.0_f64.powi(200)));
         let int_id = storage.insert(integer.clone()).unwrap();
         let float_id = storage.insert(float.clone()).unwrap();

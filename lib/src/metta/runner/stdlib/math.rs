@@ -21,10 +21,10 @@ impl Grounded for PowMathOp {
 impl CustomExecute for PowMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("pow-math expects two arguments: number (base) and number (power)");
-        let base: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
-        let pow = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let base: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
+        let pow = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         let res = match pow {
-            Number::Integer(n) => {
+            NumberValue::Small(Number::Integer(n)) => {
                 match TryInto::<i32>::try_into(n) {
                     Ok(n) => base.powi(n),
                     Err(_) => return Err(ExecError::from("power argument is too big, try using float value")),
@@ -54,7 +54,7 @@ impl Grounded for SqrtMathOp {
 impl CustomExecute for SqrtMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("sqrt-math expects one argument: number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.sqrt()))])
     }
 }
@@ -77,8 +77,8 @@ impl Grounded for AbsMathOp {
 impl CustomExecute for AbsMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("abs-math expects one argument: number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
-        Ok(vec![Atom::gnd(input.abs())])
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
+        Ok(vec![Atom::from(input.abs())])
     }
 }
 
@@ -100,8 +100,8 @@ impl Grounded for LogMathOp {
 impl CustomExecute for LogMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("log-math expects two arguments: base (number) and input value (number)");
-        let base: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
-        let input: f64 = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let base: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(1).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.log(base)))])
     }
 }
@@ -124,10 +124,10 @@ impl Grounded for TruncMathOp {
 impl CustomExecute for TruncMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("trunc-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.trunc()))]),
-            integer => Ok(vec![Atom::gnd(integer)]),
+            NumberValue::Small(Number::Float(f)) => Ok(vec![Atom::gnd(Number::Float(f.trunc()))]),
+            integer => Ok(vec![Atom::from(integer)]),
         }
     }
 }
@@ -150,10 +150,10 @@ impl Grounded for CeilMathOp {
 impl CustomExecute for CeilMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("ceil-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.ceil()))]),
-            integer => Ok(vec![Atom::gnd(integer)]),
+            NumberValue::Small(Number::Float(f)) => Ok(vec![Atom::gnd(Number::Float(f.ceil()))]),
+            integer => Ok(vec![Atom::from(integer)]),
         }
     }
 }
@@ -176,10 +176,10 @@ impl Grounded for FloorMathOp {
 impl CustomExecute for FloorMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("floor-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.floor()))]),
-            integer => Ok(vec![Atom::gnd(integer)]),
+            NumberValue::Small(Number::Float(f)) => Ok(vec![Atom::gnd(Number::Float(f.floor()))]),
+            integer => Ok(vec![Atom::from(integer)]),
         }
     }
 }
@@ -202,10 +202,10 @@ impl Grounded for RoundMathOp {
 impl CustomExecute for RoundMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("round-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.round()))]),
-            integer => Ok(vec![Atom::gnd(integer)]),
+            NumberValue::Small(Number::Float(f)) => Ok(vec![Atom::gnd(Number::Float(f.round()))]),
+            integer => Ok(vec![Atom::from(integer)]),
         }
     }
 }
@@ -228,7 +228,7 @@ impl Grounded for SinMathOp {
 impl CustomExecute for SinMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("sin-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.sin()))])
     }
 }
@@ -251,7 +251,7 @@ impl Grounded for AsinMathOp {
 impl CustomExecute for AsinMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("asin-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.asin()))])
     }
 }
@@ -274,7 +274,7 @@ impl Grounded for CosMathOp {
 impl CustomExecute for CosMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("cos-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.cos()))])
     }
 }
@@ -297,7 +297,7 @@ impl Grounded for AcosMathOp {
 impl CustomExecute for AcosMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("acos-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.acos()))])
     }
 }
@@ -320,7 +320,7 @@ impl Grounded for TanMathOp {
 impl CustomExecute for TanMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("tan-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.tan()))])
     }
 }
@@ -343,7 +343,7 @@ impl Grounded for AtanMathOp {
 impl CustomExecute for AtanMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("atan-math expects one argument: input number");
-        let input: f64 = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?.into();
+        let input: f64 = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?.into();
         Ok(vec![Atom::gnd(Number::Float(input.atan()))])
     }
 }
@@ -366,9 +366,9 @@ impl Grounded for IsNanMathOp {
 impl CustomExecute for IsNanMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("isnan-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         let res = match input {
-            Number::Float(f) => f.is_nan(),
+            NumberValue::Small(Number::Float(f)) => f.is_nan(),
             _ => false,
         };
         Ok(vec![Atom::gnd(Bool(res))])
@@ -393,9 +393,9 @@ impl Grounded for IsInfMathOp {
 impl CustomExecute for IsInfMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("isinf-math expects one argument: input number");
-        let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
+        let input = args.get(0).and_then(NumberValue::from_atom).ok_or_else(arg_error)?;
         let res = match input {
-            Number::Float(f) => f.is_infinite(),
+            NumberValue::Small(Number::Float(f)) => f.is_infinite(),
             _ => false,
         };
         Ok(vec![Atom::gnd(Bool(res))])
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn integer_abs_promotes() {
         assert_eq!(AbsMathOp{}.execute(&[Atom::gnd(Number::Integer(i64::MIN))]),
-            Ok(vec![Atom::gnd(Number::from_int_str("9223372036854775808").unwrap())]));
+            Ok(vec![Atom::from(NumberValue::from_int_str("9223372036854775808").unwrap())]));
     }
 
     #[test]
