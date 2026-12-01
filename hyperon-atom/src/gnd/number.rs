@@ -423,6 +423,10 @@ mod tests {
         assert!(wide.as_gnd::<Number>().is_none());
         assert_eq!(wide.clone(), float);
         assert_eq!(float, wide);
+        assert_eq!(crate::matcher::match_atoms(&wide, &float).count(), 1);
+        assert_eq!(crate::matcher::match_atoms(&float, &wide).count(), 1);
+        let neighbor = Atom::from(NumberValue::from_int_str("9223372036854775809").unwrap());
+        assert_eq!(crate::matcher::match_atoms(&neighbor, &float).count(), 0);
     }
 
     #[test]
