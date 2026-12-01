@@ -30,7 +30,7 @@ impl CustomExecute for PowMathOp {
                     Err(_) => return Err(ExecError::from("power argument is too big, try using float value")),
                 }
             },
-            Number::Float(f) => base.powf(f),
+            floating_power => base.powf(floating_power.into()),
         };
         Ok(vec![Atom::gnd(Number::Float(res))])
     }
@@ -78,12 +78,7 @@ impl CustomExecute for AbsMathOp {
     fn execute(&self, args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
         let arg_error = || ExecError::from("abs-math expects one argument: number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
-        match input {
-            Number::Integer(n) => n.checked_abs()
-                .map(|res| vec![Atom::gnd(Number::Integer(res))])
-                .ok_or_else(|| ExecError::from("IntegerOverflow")),
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.abs()))])
-        }
+        Ok(vec![Atom::gnd(input.abs())])
     }
 }
 
@@ -131,8 +126,8 @@ impl CustomExecute for TruncMathOp {
         let arg_error = || ExecError::from("trunc-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Integer(n) => Ok(vec![Atom::gnd(Number::Integer(n))]),
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.trunc()))])
+            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.trunc()))]),
+            integer => Ok(vec![Atom::gnd(integer)]),
         }
     }
 }
@@ -157,8 +152,8 @@ impl CustomExecute for CeilMathOp {
         let arg_error = || ExecError::from("ceil-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Integer(n) => Ok(vec![Atom::gnd(Number::Integer(n))]),
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.ceil()))])
+            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.ceil()))]),
+            integer => Ok(vec![Atom::gnd(integer)]),
         }
     }
 }
@@ -183,8 +178,8 @@ impl CustomExecute for FloorMathOp {
         let arg_error = || ExecError::from("floor-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Integer(n) => Ok(vec![Atom::gnd(Number::Integer(n))]),
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.floor()))])
+            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.floor()))]),
+            integer => Ok(vec![Atom::gnd(integer)]),
         }
     }
 }
@@ -209,8 +204,8 @@ impl CustomExecute for RoundMathOp {
         let arg_error = || ExecError::from("round-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         match input {
-            Number::Integer(n) => Ok(vec![Atom::gnd(Number::Integer(n))]),
-            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.round()))])
+            Number::Float(f) => Ok(vec![Atom::gnd(Number::Float(f.round()))]),
+            integer => Ok(vec![Atom::gnd(integer)]),
         }
     }
 }
@@ -373,8 +368,8 @@ impl CustomExecute for IsNanMathOp {
         let arg_error = || ExecError::from("isnan-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         let res = match input {
-            Number::Integer(_) => false,
             Number::Float(f) => f.is_nan(),
+            _ => false,
         };
         Ok(vec![Atom::gnd(Bool(res))])
     }
@@ -400,8 +395,8 @@ impl CustomExecute for IsInfMathOp {
         let arg_error = || ExecError::from("isinf-math expects one argument: input number");
         let input = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         let res = match input {
-            Number::Integer(_) => false,
             Number::Float(f) => f.is_infinite(),
+            _ => false,
         };
         Ok(vec![Atom::gnd(Bool(res))])
     }
@@ -474,9 +469,9 @@ mod tests {
     }
 
     #[test]
-    fn integer_abs_overflow() {
+    fn integer_abs_promotes() {
         assert_eq!(AbsMathOp{}.execute(&[Atom::gnd(Number::Integer(i64::MIN))]),
-            Err(ExecError::from("IntegerOverflow")));
+            Ok(vec![Atom::gnd(Number::from_int_str("9223372036854775808").unwrap())]));
     }
 
     #[test]

@@ -8,6 +8,7 @@ use hyperon_atom::gnd::bool::*;
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::OnceLock;
+use num_bigint::BigInt;
 
 /// The value of a decimal digit of any script, for the digits that `\d` in the
 /// number tokens accepts.
@@ -46,9 +47,7 @@ fn ascii_decimal_digits(text: &str) -> Cow<'_, str> {
 }
 
 fn integer_token(token: &str) -> Result<Atom, String> {
-    let n = ascii_decimal_digits(token).parse::<i64>()
-        .map_err(|e| format!("Could not parse integer: '{token}', {e}"))?;
-    Ok(Atom::gnd(Number::Integer(n)))
+    Number::from_int_str(&ascii_decimal_digits(token)).map(Atom::gnd)
 }
 
 fn float_token(token: &str) -> Result<Atom, String> {
@@ -57,26 +56,34 @@ fn float_token(token: &str) -> Result<Atom, String> {
     Ok(Atom::gnd(Number::Float(n)))
 }
 
-// Arithmetic operators supply a checked integer method; other operators keep
-// their usual integer behavior. Floating-point operations do not use this helper.
-macro_rules! binary_integer_result {
-    ($a:ident, $b:ident, $op:tt, $checked_op:ident) => {
-        $a.$checked_op($b).ok_or_else(|| ExecError::from("IntegerOverflow"))?
-    };
-    ($a:ident, $b:ident, $op:tt) => { $a $op $b };
+// Stay inline for machine integers, promote only on overflow or a wide
+// operand, and narrow the exact answer with Number::from.
+#[inline]
+fn binary_arithmetic(
+    a: Number, b: Number,
+    small: impl FnOnce(i64, i64) -> Option<i64>,
+    wide: impl FnOnce(&BigInt, &BigInt) -> BigInt,
+    float: impl FnOnce(f64, f64) -> f64,
+) -> Number {
+    let (a, b) = Number::promote(a, b);
+    match (&a, &b) {
+        (Number::Float(a), Number::Float(b)) => return Number::Float(float(*a, *b)),
+        (Number::Integer(a), Number::Integer(b)) => {
+            if let Some(n) = small(*a, *b) {
+                return Number::Integer(n);
+            }
+        },
+        _ => {},
+    }
+    wide(&a.as_bigint().expect("integer operand"), &b.as_bigint().expect("integer operand")).into()
 }
 
 // Comparisons keep the integer exact; arithmetic still uses numeric promotion.
 macro_rules! binary_number_result {
     ($a:ident, $b:ident, $op:tt, Bool) => { Bool($a $op $b) };
-    ($a:ident, $b:ident, $op:tt, Number $(, $checked_op:ident)?) => {{
-        match Number::promote($a, $b) {
-            (Number::Integer(a), Number::Integer(b)) =>
-                binary_integer_result!(a, b, $op $(, $checked_op)?).into(),
-            (Number::Float(a), Number::Float(b)) => (a $op b).into(),
-            _ => unreachable!(),
-        }
-    }};
+    ($a:ident, $b:ident, $op:tt, Number, $checked_op:ident) => {
+        binary_arithmetic($a, $b, i64::$checked_op, |a, b| a $op b, |a, b| a $op b)
+    };
 }
 
 macro_rules! def_binary_number_op {
@@ -215,15 +222,11 @@ impl CustomExecute for DivOp {
         let dividend = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         let divisor = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
 
-        let (dividend, divisor) = Number::promote(dividend, divisor);
-        match (dividend, divisor) {
-            (Number::Integer(_), Number::Integer(0)) => Err(ExecError::from("DivisionByZero")),
-            (Number::Integer(a), Number::Integer(b)) => a.checked_div(b)
-                .map(|res| vec![Atom::gnd(Number::Integer(res))])
-                .ok_or_else(|| ExecError::from("IntegerOverflow")),
-            (Number::Float(a), Number::Float(b)) => Ok(vec![Atom::gnd(Number::Float(a / b))]),
-            _ => panic!("Unexpected state")
+        if matches!(divisor, Number::Integer(0)) && !matches!(dividend, Number::Float(_)) {
+            return Err(ExecError::from("DivisionByZero"));
         }
+        let result = binary_arithmetic(dividend, divisor, i64::checked_div, |a, b| a / b, |a, b| a / b);
+        Ok(vec![Atom::gnd(result)])
     }
 }
 
@@ -252,14 +255,12 @@ impl CustomExecute for ModOp {
         let a = args.get(0).and_then(Number::from_atom).ok_or_else(arg_error)?;
         let b = args.get(1).and_then(Number::from_atom).ok_or_else(arg_error)?;
 
-        let (a, b) = Number::promote(a, b);
-        match (a, b) {
-            (Number::Integer(_), Number::Integer(0)) => Err(ExecError::from("DivisionByZero")),
-            // wrapping_rem returns 0 for i64::MIN % -1, which is the exact remainder
-            (Number::Integer(a), Number::Integer(b)) => Ok(vec![Atom::gnd(Number::Integer(a.wrapping_rem(b)))]),
-            (Number::Float(a), Number::Float(b)) => Ok(vec![Atom::gnd(Number::Float(a % b))]),
-            _ => panic!("Unexpected state"),
+        if matches!(b, Number::Integer(0)) && !matches!(a, Number::Float(_)) {
+            return Err(ExecError::from("DivisionByZero"));
         }
+        // wrapping_rem gives the exact 0 for i64::MIN % -1.
+        let result = binary_arithmetic(a, b, |a, b| Some(a.wrapping_rem(b)), |a, b| a % b, |a, b| a % b);
+        Ok(vec![Atom::gnd(result)])
     }
 }
 
@@ -361,7 +362,8 @@ mod tests {
             ("-९२२३३७२०३६८५४७७५८०८", i64::MIN)] {
             assert_eq!(integer_token(text), Ok(Atom::gnd(Number::Integer(value))));
         }
-        for text in ["²", "½", "−۳", "1٬٢", "९२२३३७२०३६८५४७७५८०८"] {
+        assert_eq!(integer_token("९२२३३७२०३६८५४७७५८०८").unwrap().to_string(), "9223372036854775808");
+        for text in ["²", "½", "−۳", "1٬٢"] {
             assert!(integer_token(text).is_err(), "{text}");
         }
         assert_eq!(float_token("١2.۵e-۱"), Ok(Atom::gnd(Number::Float(1.25))));
@@ -389,36 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn integer_add_overflow() {
-        for (a, b) in [(i64::MAX, 1), (i64::MIN, -1)] {
-            assert_eq!(SumOp{}.execute(&[Atom::gnd(Number::Integer(a)), Atom::gnd(Number::Integer(b))]),
-                Err(ExecError::from("IntegerOverflow")));
-        }
-    }
-
-    #[test]
-    fn integer_sub_overflow() {
-        for (a, b) in [(i64::MIN, 1), (i64::MAX, -1), (0, i64::MIN)] {
-            assert_eq!(SubOp{}.execute(&[Atom::gnd(Number::Integer(a)), Atom::gnd(Number::Integer(b))]),
-                Err(ExecError::from("IntegerOverflow")));
-        }
-    }
-
-    #[test]
-    fn integer_mul_overflow() {
-        for (a, b) in [(i64::MAX, 2), (i64::MIN, -1), (i64::MIN, 2)] {
-            assert_eq!(MulOp{}.execute(&[Atom::gnd(Number::Integer(a)), Atom::gnd(Number::Integer(b))]),
-                Err(ExecError::from("IntegerOverflow")));
-        }
-    }
-
-    #[test]
-    fn integer_div_overflow() {
-        assert_eq!(DivOp{}.execute(&[Atom::gnd(Number::Integer(i64::MIN)), Atom::gnd(Number::Integer(-1))]),
-            Err(ExecError::from("IntegerOverflow")));
-    }
-
-    #[test]
     fn integer_arithmetic_boundaries() {
         // An i128 oracle checks exact results on both sides of each i64 boundary.
         let values = [i64::MIN, i64::MIN + 1, -4294967296, -3037000500, -2, -1,
@@ -432,15 +404,14 @@ mod tests {
                     ("-", &SubOp{}, wide_a - wide_b),
                     ("*", &MulOp{}, wide_a * wide_b),
                 ];
-                let expected = |wide| i64::try_from(wide)
-                    .map(|n| vec![Atom::gnd(Number::Integer(n))])
-                    .map_err(|_| ExecError::from("IntegerOverflow"));
+                let expected = |wide: i128| {
+                    Ok(vec![Atom::gnd(Number::from_int_str(&wide.to_string()).unwrap())])
+                };
                 for (name, op, wide) in cases {
                     let actual = op.execute(&args);
                     assert_eq!(actual, expected(wide), "{a} {name} {b}");
-                    if let Ok(values) = actual {
-                        assert!(matches!(Number::from_atom(&values[0]), Some(Number::Integer(_))));
-                    }
+                    assert_eq!(matches!(Number::from_atom(&actual.unwrap()[0]), Some(Number::Integer(_))),
+                               i64::try_from(wide).is_ok(), "{a} {name} {b}");
                 }
                 let quotient = if b == 0 {
                     Err(ExecError::from("DivisionByZero"))
@@ -449,20 +420,35 @@ mod tests {
                 };
                 let actual = DivOp{}.execute(&args);
                 assert_eq!(actual, quotient, "{a} / {b}");
-                if let Ok(values) = actual {
-                    assert!(matches!(Number::from_atom(&values[0]), Some(Number::Integer(_))));
+                if b != 0 {
+                    let exact = wide_a / wide_b;
+                    assert_eq!(matches!(Number::from_atom(&actual.unwrap()[0]), Some(Number::Integer(_))),
+                               i64::try_from(exact).is_ok());
+                    assert_eq!(ModOp{}.execute(&args), expected(wide_a % wide_b));
+                } else {
+                    assert_eq!(ModOp{}.execute(&args), Err(ExecError::from("DivisionByZero")));
                 }
             }
         }
     }
 
     #[test]
-    fn integer_overflow_reaches_the_interpreter() {
-        for call in ["(+ 9223372036854775807 1)", "(- -9223372036854775808 1)",
-            "(* 9223372036854775807 2)", "(/ -9223372036854775808 -1)",
-            "(abs-math -9223372036854775808)"] {
+    fn wide_integer_arithmetic_reaches_the_interpreter() {
+        for (call, result) in [
+            ("(+ 9223372036854775807 1)", "9223372036854775808"),
+            ("(- -9223372036854775808 1)", "-9223372036854775809"),
+            ("(* 9223372036854775807 2)", "18446744073709551614"),
+            ("(/ -9223372036854775808 -1)", "9223372036854775808"),
+            ("(abs-math -9223372036854775808)", "9223372036854775808"),
+            ("(+ -9223372036854775809 2)", "-9223372036854775807"),
+            ("(+ 99999999999999999999999999999999999999999999999999 1)",
+             "100000000000000000000000000000000000000000000000000"),
+            ("(/ -100000000000000000000000000000000000000 3)",
+             "-33333333333333333333333333333333333333"),
+            ("(% -100000000000000000000000000000000000000 3)", "-1"),
+        ] {
             assert_eq!(run_program(&format!(
-                "!(assertEqual {call} (Error {call} IntegerOverflow)) !(+ 2 3)")),
+                "!(assertEqual {call} {result}) !(+ 2 3)")),
                 Ok(vec![vec![UNIT_ATOM], vec![Atom::gnd(Number::Integer(5))]]), "{call}");
         }
     }

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use hyperon_atom::{Atom, ExecError, gnd::GroundedFunctionAtom, ExpressionAtom};
 use crate::metta::{ARROW_SYMBOL, ATOM_TYPE_ATOM};
 use crate::space::grounding::GroundingSpace;
@@ -7,7 +8,7 @@ use crate::metta::runner::{Metta, ModuleLoader, RunContext};
 use crate::metta::runner::modules::MettaMod;
 use hyperon_atom::gnd::str::ATOM_TYPE_STRING;
 use hyperon_atom::gnd::str::Str;
-use serde_json::Value;
+use serde_json::value::RawValue;
 use hyperon_space::ATOM_TYPE_SPACE;
 use crate::metta::runner::DynSpace;
 use hyperon_atom::gnd::bool::*;
@@ -153,6 +154,7 @@ fn encode_atom<W: Write>(writer: &mut W, input: &Atom) -> Result<(), JSONError> 
                         .map_err(|err| JSONError::Runtime(format!("Encode integer failed: {}", err))),
                     Number::Float(f) => serde_json::to_writer(writer, &f)
                         .map_err(|err| JSONError::Runtime(format!("Encode float failed: {}", err))),
+                    Number::BigInt(i) => Ok(write!(writer, "{}", i.as_ref())?),
                 }
             } else if typ == ATOM_TYPE_SPACE {
                 encode_dictspace(writer, &input)
@@ -197,16 +199,42 @@ fn json_encode(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     Ok(vec![Atom::gnd(Str::from_string(json))])
 }
 
-fn decode_value(v: &Value) -> Result<Atom, ExecError> {
-    match v {
-        Value::Array(_) => {match decode_array(v.as_array().unwrap()) {
-            Ok(atom) => Ok(atom),
-            Err(err) => Err(err),
-        }},
-        Value::Null => Ok(Atom::sym("null")),
-        Value::Bool(_) => Ok(Atom::gnd(Bool(v.as_bool().unwrap()))),
-        Value::String(_) => {
-            let decoded_string = v.to_string();
+fn json_decode_error(error: serde_json::Error) -> ExecError {
+    ExecError::from(format!("Failed to decode string. Reason: {error}"))
+}
+
+// Keep the lexeme of each number. This lets integers widen to Number without
+// passing through f64, while ordinary JSON keys remain ordinary strings.
+fn decode_value(value: &RawValue, depth: u8) -> Result<Atom, ExecError> {
+    let text = value.get();
+    let first = text.as_bytes()[0];
+    // A borrowed RawValue has no recursive Value tree. Keep serde_json's
+    // ordinary nesting limit while decoding its children.
+    if depth == 127 && matches!(first, b'[' | b'{') {
+        return Err(ExecError::from("Failed to decode string. Reason: recursion limit exceeded"));
+    }
+
+    match first {
+        b'[' => {
+            let children: Vec<&RawValue> = serde_json::from_str(text).map_err(json_decode_error)?;
+            let elements = children.into_iter()
+                .map(|child| decode_value(child, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+            Ok(Atom::expr(elements))
+        },
+        b'{' => {
+            let children: BTreeMap<String, &RawValue> = serde_json::from_str(text).map_err(json_decode_error)?;
+            let mut space = GroundingSpace::new();
+            for (key, child) in children {
+                let decoded = decode_value(child, depth + 1)?;
+                space.add(Atom::expr([Atom::gnd(Str::from_string(key)), decoded]));
+            }
+            Ok(Atom::gnd(DynSpace::new(space)))
+        },
+        b'n' => Ok(Atom::sym("null")),
+        b't' | b'f' => Ok(Atom::gnd(Bool(first == b't'))),
+        b'"' => {
+            let value: String = serde_json::from_str(text).map_err(json_decode_error)?;
+            let decoded_string = serde_json::to_string(&value).map_err(json_decode_error)?;
             if decoded_string.starts_with("\"sym!:") {
                 let slice = &decoded_string[6..decoded_string.len() - 1];
                 Ok(Atom::sym(slice))
@@ -216,60 +244,25 @@ fn decode_value(v: &Value) -> Result<Atom, ExecError> {
                 Ok(Atom::var(slice))
             }
             else {
-                Ok(Atom::gnd(Str::from_string(v.to_string())))
+                Ok(Atom::gnd(Str::from_string(decoded_string)))
             }
         },
-        Value::Object(_) => {match decode_object(&v.clone()) {
-            Ok(atom) => Ok(atom),
-            Err(err) => Err(err),
-        }},
-        Value::Number(_) => {
-            if v.is_i64() {
-                Ok(Atom::gnd(Number::Integer(v.as_i64().unwrap())))
-            }
-            else if v.is_f64() {
-                Ok(Atom::gnd(Number::Float(v.as_f64().unwrap())))
-            }
-            else {
-                Err(ExecError::from("Currently u64 type is not supported"))
+        _ => {
+            if text == "-0" || text.contains(['.', 'e', 'E']) {
+                serde_json::from_str::<f64>(text).map(|float| Atom::gnd(Number::Float(float)))
+                    .map_err(json_decode_error)
+            } else {
+                Number::from_int_str(text).map(Atom::gnd).map_err(ExecError::from)
             }
         },
     }
 }
-
-fn decode_object(obj: &Value) -> Result<Atom, ExecError> {
-    let dict = obj.as_object().unwrap();
-    let keys = dict.keys();
-    let mut space = GroundingSpace::new();
-    for key in keys {
-        let value = dict.get(key).unwrap();
-        match decode_value(value) {
-            Ok(decoded) => space.add(Atom::expr([Atom::gnd(Str::from_string(key.clone())), decoded])),
-            Err(err) => return Err(err)
-        }
-    }
-    Ok(Atom::gnd(DynSpace::new(space)))
-}
-
-fn decode_array(arr: &Vec<Value>) -> Result<Atom, ExecError> {
-    let mut res: Vec<Atom> = vec![];
-    for val in arr {
-        match decode_value(val) {
-            Ok(atom) => res.push(atom),
-            Err(err) => return Err(err)
-        }
-    }
-    Ok(Atom::expr(res))
-}
-
 
 fn json_decode(args: &[Atom]) -> Result<Vec<Atom>, ExecError> {
     let arg_error = || ExecError::from("json-decode expects string to decode as input");
     let input = args.get(0).and_then(Str::from_atom).ok_or_else(arg_error)?;
-    match &serde_json::from_str(input.as_str()) {
-        Ok(decoded) => Ok(vec![decode_value(decoded)?]),
-        Err(e) => Err(ExecError::from(format!("Failed to decode string. Reason: {}", e))),
-    }
+    let value = serde_json::from_str::<&RawValue>(input.as_str()).map_err(json_decode_error)?;
+    Ok(vec![decode_value(value, 0)?])
 }
 
 #[cfg(test)]
@@ -315,6 +308,23 @@ mod tests {
             vec![UNIT_ATOM],
             vec![UNIT_ATOM],
         ]));
+    }
+
+    #[test]
+    fn json_preserves_wide_integer_values() {
+        let program = r#"
+            !(import! &self json)
+            !(assertEqual (json-decode "18446744073709551615") 18446744073709551615)
+            !(assertEqual (json-encode 340282366920938463463374607431768211456)
+                          "340282366920938463463374607431768211456")
+            !(assertEqual (json-decode "[-340282366920938463463374607431768211457, 1e3]")
+                          (-340282366920938463463374607431768211457 1000.0))
+            !(assertEqual (let $object (json-decode "{\"$serde_json::private::Number\": 9223372036854775808}")
+                               (get-keys $object))
+                          "$serde_json::private::Number")
+            !(assertEqual (let $number (json-decode "-0") (json-encode $number)) "-0.0")
+        "#;
+        assert_eq!(run_program(program), Ok(vec![vec![UNIT_ATOM]; 6]));
     }
 
     #[cfg(feature="benchmark")]
