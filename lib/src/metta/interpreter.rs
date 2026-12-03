@@ -6,14 +6,18 @@ use hyperon_atom::matcher::*;
 use hyperon_space::*;
 use crate::metta::*;
 use crate::metta::types::*;
-use crate::metta::runner::stdlib::core::IfEqualOp;
+use crate::metta::runner::stdlib::arithmetics::{
+    AndOp, DivOp, GreaterEqOp, GreaterOp, LessEqOp, LessOp, ModOp, MulOp,
+    NotOp, OrOp, SubOp, SumOp, XorOp,
+};
+use crate::metta::runner::stdlib::core::{EqualOp, IfEqualOp};
 use hyperon_common::collections::CowArray;
 
 use std::fmt::{Debug, Display, Formatter};
 use std::convert::TryFrom;
 use std::rc::Rc;
 use std::fmt::Write;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use itertools::Itertools;
 use hyperon_atom::gnd::number::Number;
 
@@ -157,11 +161,12 @@ impl Display for InterpretedAtom {
 #[derive(Debug)]
 struct InterpreterContext {
     space: DynSpace,
+    blocked_conversion: Option<Cell<bool>>,
 }
 
 impl InterpreterContext {
     fn new(space: DynSpace) -> Self {
-        Self{ space }
+        Self { space, blocked_conversion: None }
     }
 }
 
@@ -288,6 +293,33 @@ pub fn interpret(space: DynSpace, expr: &Atom) -> Result<Vec<Atom>, String> {
         state = interpret_step(state);
     }
     state.into_result()
+}
+
+/// Run the ordinary evaluator with a fuel bound and only pure operations.
+pub(super) fn interpret_conversion(space: DynSpace, expr: &Atom, steps: usize) -> Option<Vec<Atom>> {
+    let mut state = interpret_init(space, expr);
+    state.context.blocked_conversion = Some(Cell::new(false));
+    for _ in 0..steps {
+        if !state.has_next() {
+            break;
+        }
+        state = interpret_step(state);
+        if state.context.blocked_conversion.as_ref().is_some_and(Cell::get) {
+            break;
+        }
+    }
+    if state.has_next() || state.context.blocked_conversion.as_ref().is_some_and(Cell::get) {
+        // Free the unfinished frames one at a time: dropping a deep chain of
+        // them at once recurses and can overflow the native stack.
+        for InterpretedAtom(stack, _) in state.plan {
+            let mut prev = stack.prev;
+            while let Some(frame) = prev {
+                prev = Rc::try_unwrap(frame).ok().and_then(|frame| frame.into_inner().prev);
+            }
+        }
+        return None;
+    }
+    state.into_result().ok()
 }
 
 fn is_embedded_op(atom: &Atom) -> bool {
@@ -475,7 +507,7 @@ fn finished_result(atom: Atom, bindings: Bindings, prev: Option<Rc<RefCell<Stack
     vec![InterpretedAtom(Stack::finished(prev, atom), bindings)]
 }
 
-fn evalc(_context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec<InterpretedAtom> {
+fn evalc(context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec<InterpretedAtom> {
     let Stack{ prev, atom: eval, vars, .. } = stack;
     let (to_eval, space) = match_atom!{
         eval ~ [_op, to_eval, space]
@@ -486,7 +518,7 @@ fn evalc(_context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec
         }
     };
     let space = space.as_gnd::<DynSpace>().unwrap();
-    eval_impl(to_eval, &space, bindings, prev, vars)
+    eval_impl(context, to_eval, space, bindings, prev, vars)
 }
 
 fn eval(context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec<InterpretedAtom> {
@@ -498,17 +530,58 @@ fn eval(context: &InterpreterContext, stack: Stack, bindings: Bindings) -> Vec<I
             return finished_result(error_msg(eval, error), bindings, prev);
         }
     };
-    eval_impl(to_eval, &context.space, bindings, prev, vars)
+    eval_impl(context, to_eval, &context.space, bindings, prev, vars)
 }
 
-fn eval_impl(to_eval: Atom, space: &DynSpace, bindings: Bindings, prev: Option<Rc<RefCell<Stack>>>, vars: Variables) -> Vec<InterpretedAtom> {
+fn conversion_operator(head: &Atom, args: &[Atom]) -> bool {
+    // Plain HE's arithmetic can panic or wrap on an invalid integer
+    // operation. A type comparison cannot learn a result from that.
+    let checked: Option<fn(i64, i64) -> Option<i64>> = if head.as_gnd::<SumOp>().is_some() {
+        Some(i64::checked_add)
+    } else if head.as_gnd::<SubOp>().is_some() {
+        Some(i64::checked_sub)
+    } else if head.as_gnd::<MulOp>().is_some() {
+        Some(i64::checked_mul)
+    } else if head.as_gnd::<DivOp>().is_some() {
+        Some(i64::checked_div)
+    } else if head.as_gnd::<ModOp>().is_some() {
+        Some(i64::checked_rem)
+    } else {
+        None
+    };
+    if let Some(checked) = checked {
+        return match args {
+            [left, right, ..] => match (Number::from_atom(left), Number::from_atom(right)) {
+                (Some(Number::Integer(left)), Some(Number::Integer(right))) =>
+                    checked(left, right).is_some(),
+                _ => true,
+            },
+            _ => true,
+        };
+    }
+    head.as_gnd::<IfEqualOp>().is_some()
+        || head.as_gnd::<EqualOp>().is_some()
+        || head.as_gnd::<LessOp>().is_some()
+        || head.as_gnd::<GreaterOp>().is_some() || head.as_gnd::<LessEqOp>().is_some()
+        || head.as_gnd::<GreaterEqOp>().is_some() || head.as_gnd::<AndOp>().is_some()
+        || head.as_gnd::<OrOp>().is_some() || head.as_gnd::<XorOp>().is_some()
+        || head.as_gnd::<NotOp>().is_some()
+}
+
+fn eval_impl(context: &InterpreterContext, to_eval: Atom, space: &DynSpace, bindings: Bindings, prev: Option<Rc<RefCell<Stack>>>, vars: Variables) -> Vec<InterpretedAtom> {
     let to_eval = apply_bindings_to_atom_move(to_eval, &bindings);
     log::debug!("eval: to_eval: {}", to_eval);
     match atom_as_slice(&to_eval) {
-        Some([Atom::Grounded(op), args @ ..]) => {
+        Some([head @ Atom::Grounded(op), args @ ..]) => {
             match op.as_grounded().as_execute() {
                 None => query(space, prev, to_eval, bindings, vars),
                 Some(executable) => {
+                    if let Some(blocked) = &context.blocked_conversion {
+                        if !conversion_operator(head, args) {
+                            blocked.set(true);
+                            return vec![];
+                        }
+                    }
                     let exec_res = executable.execute_bindings(args);
                     match exec_res {
                         Ok(results) => {
@@ -1037,7 +1110,7 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
 
     let mut errors = Vec::with_capacity(types.len());
     for actual_type in types.into_iter().filter(AtomType::is_valid).map(AtomType::into_atom) {
-        let res = match_types(&expected_type, &actual_type, bindings.clone());
+        let res = match_types(space, &expected_type, &actual_type, bindings.clone());
         match res {
             Ok(it) => return Box::new(it.map(move |b| (return_atom(atom.clone()), b))),
             Err(_) => errors.push(actual_type),
@@ -1050,28 +1123,19 @@ fn type_cast(space: Atom, atom: Atom, expected_type: Atom, bindings: Bindings) -
     }))
 }
 
-fn match_types(type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
+fn match_types(space: &DynSpace, type1: &Atom, type2: &Atom, bindings: Bindings) -> Result<MatchResultIter, MatchResultIter>  {
     if *type1 == ATOM_TYPE_UNDEFINED
         || *type2 == ATOM_TYPE_UNDEFINED
         || *type1 == ATOM_TYPE_ATOM
         || *type2 == ATOM_TYPE_ATOM {
         Ok(once(bindings))
     } else {
-        let bindings_copy = bindings.clone();
-        let mut result = match_atoms(type1, type2)
-            .flat_map(move |b| b.merge(&bindings).into_iter())
-            .peekable();
-        if result.peek().is_none() {
-            log::trace!("match_types: no match: {} !~ {}", type1, type2);
-            Err(once(bindings_copy))
-        } else {
-            if log::log_enabled!(log::Level::Trace) {
-                let result: Vec<Bindings> = result.collect();
-                log::trace!("match_types: match: {} ~ {}, bindings {:?}", type1, type2, result);
-                Ok(Box::new(result.into_iter()))
-            } else {
-                Ok(Box::new(result))
-            }
+        match match_types_with_conversion(space, type1, type2, &bindings, match_atoms) {
+            Some(matched) => Ok(matched),
+            None => {
+                log::trace!("match_types: no match: {} !~ {}", type1, type2);
+                Err(once(bindings))
+            },
         }
     }
 }
@@ -1309,7 +1373,7 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
             // in metta_impl() Rust function which compares it with passed expression
             // meta-type. Thus if expected_type is meta-type it is always first compared to the
             // expression's meta-type and type check finishes.
-            match match_types(ret_type, expected_type, bindings) {
+            match match_types(space, ret_type, expected_type, bindings) {
                 Ok(matches) => Box::new(matches.map(move |bindings| (Ok((op_type.clone(), ret_type.clone())), bindings))),
                 Err(nomatch) => Box::new(nomatch.map(move |bindings| (Err(Atom::expr([ERROR_SYMBOL, expr.clone(), Atom::expr([BAD_TYPE_SYMBOL, expected_type.clone(), ret_type.clone()])])), bindings))),
             }
@@ -1325,7 +1389,7 @@ fn check_if_function_type_is_applicable_<'a>(expr: &'a Atom, op_type: &'a Atom,
                 let iter = actual_arg_types.flat_map(move |actual_arg_type| -> Box<dyn Iterator<Item=(Result<(Atom, Atom), Atom>, Bindings)> + '_> {
                     match actual_arg_type.into_atom_or_error() {
                         Ok(actual_arg_type) => {
-                            match match_types(formal_arg_type, &actual_arg_type, bindings.clone()) {
+                            match match_types(space, formal_arg_type, &actual_arg_type, bindings.clone()) {
                                 Ok(matches) => {
                                     let actual_args = actual_args.clone();
                                     let arg_types = arg_types.clone();
