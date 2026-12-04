@@ -19,14 +19,14 @@
 //! of `%Undefined%` type can be matched with any type required.
 
 use super::*;
-use hyperon_atom::matcher::{Bindings, BindingsSet, apply_bindings_to_atom_move, atoms_are_equivalent};
+use hyperon_atom::matcher::{Bindings, BindingsSet, MatchResultIter, apply_bindings_to_atom_move, atoms_are_equivalent};
 use hyperon_space::DynSpace;
 
+use std::cell::Cell;
 use std::fmt::{Display, Debug};
 use std::collections::HashSet;
 use itertools::Itertools;
 use hyperon_atom::gnd::number::Number;
-use std::cell::Cell;
 
 /// Default bound on the depth of subtype derivations: 0, which means no bound. The search for
 /// supertypes is bounded only when the user sets a bound, like the interpreter's stack depth.
@@ -162,15 +162,15 @@ impl Iterator for TypeClosure<'_> {
     }
 }
 
-fn check_arg_types(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom) -> () {
+fn check_arg_types(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[Vec<Atom>], types: &mut Vec<AtomType>, expected: &[Atom], ret_typ: &Atom, atom: &Atom, fn_type_atom: &Atom) -> () {
     if actual.len() != expected.len() {
         types.push(AtomType::error(fn_type_atom.clone(), Atom::expr([ERROR_SYMBOL, atom.clone(), INCORRECT_NUMBER_OF_ARGUMENTS_SYMBOL])));
     } else {
-        check_arg_types_internal(actual, meta, expected, Bindings::new(), types, fn_type_atom, atom, ret_typ, actual.len());
+        check_arg_types_internal(space, actual, meta, expected, Bindings::new(), types, fn_type_atom, atom, ret_typ, actual.len());
     }
 }
 
-fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], bindings: Bindings, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize) -> () {
+fn check_arg_types_internal(space: &DynSpace, actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expected: &[Atom], bindings: Bindings, types: &mut Vec<AtomType>, fn_type_atom: &Atom, atom: &Atom, ret_typ: &Atom, start_len: usize) -> () {
     log::trace!("check_arg_types: actual: {}, expected: {}",
         actual.iter().format_with(", ", |v, f| f(&format_args!("{}", v.iter().format(", ")))),
         expected.iter().format(", "));
@@ -192,8 +192,9 @@ fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expect
             } else {
                 &mut actual.into_iter()
                     .filter(|typ| typ.is_valid())
-                    .flat_map(|typ| match_reducted_types(typ.as_atom(), expected))
-                    .flat_map(|b| b.merge(&bindings))
+                    .flat_map(|typ| match_types_with_conversion(
+                        space, typ.as_atom(), expected, &bindings, match_reducted_types))
+                    .flatten()
             };
             let mut matches = matches.peekable();
             if matches.peek().is_none() {
@@ -205,7 +206,7 @@ fn check_arg_types_internal(actual: &[Vec<AtomType>], meta: &[Vec<Atom>], expect
                 }
             } else {
                 for b in matches {
-                    check_arg_types_internal(actual_tail, meta_tail, expected_tail, b, types, fn_type_atom, atom, ret_typ, start_len);
+                    check_arg_types_internal(space, actual_tail, meta_tail, expected_tail, b, types, fn_type_atom, atom, ret_typ, start_len);
                 }
             }
         },
@@ -700,14 +701,14 @@ impl<'a> ExprTypeInfoBuilder<'a> {
 // This is a tricky logic. To simplify it we could  separate tuple and
 // function application using separate Atom types. Or use an embedded atom
 // to designate function application.
-fn get_application_types(atom: &Atom, expr: &ExpressionAtom, type_info: ExprTypeInfo) -> Vec<AtomType> {
+fn get_application_types(space: &DynSpace, atom: &Atom, expr: &ExpressionAtom, type_info: ExprTypeInfo) -> Vec<AtomType> {
     let args = get_args(expr);
     let meta_arg_types: Vec<Vec<Atom>> = args.iter().map(|a| vec![get_meta_type(a), ATOM_TYPE_ATOM]).collect();
     let mut types = Vec::with_capacity(type_info.op_func_types.len());
     for fn_type in type_info.op_func_types.into_iter() {
         let (expected, ret_typ) = get_arg_types(&fn_type);
         let fn_type_atom = fn_type.as_atom();
-        check_arg_types(&type_info.arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom);
+        check_arg_types(space, &type_info.arg_types, meta_arg_types.as_slice(), &mut types, expected, ret_typ, atom, fn_type_atom);
     }
     log::trace!("get_application_types: function application {} types {}", atom, types.iter().format(", "));
     types
@@ -814,7 +815,7 @@ impl Iterator for ExpressionTypes<'_> {
                             let type_info = self.type_info.take().expect("expression type info");
                             match type_info.finish() {
                                 Ok(type_info) => {
-                                    let applications = get_application_types(&self.atom, &self.expr, type_info);
+                                    let applications = get_application_types(self.space, &self.atom, &self.expr, type_info);
                                     self.stage = ExpressionTypeStage::Applications(applications.into_iter());
                                 },
                                 Err(errors) => {
@@ -877,6 +878,87 @@ fn has_undefined_type(atom: &Atom) -> bool {
     atom.iter().any(|atom| *atom == ATOM_TYPE_UNDEFINED)
 }
 
+const CONVERSION_STEPS: usize = 100_000;
+
+thread_local! {
+    static CONVERTING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ConversionScope;
+
+impl Drop for ConversionScope {
+    fn drop(&mut self) {
+        CONVERTING.with(|state| state.set(false));
+    }
+}
+
+/// Preserve each check's syntactic matching policy, including its treatment
+/// of unknown types. Only a failed comparison asks for normal forms.
+pub(crate) fn match_types_with_conversion(
+    space: &DynSpace,
+    left: &Atom,
+    right: &Atom,
+    bindings: &Bindings,
+    match_syntax: fn(&Atom, &Atom) -> MatchResultIter,
+) -> Option<MatchResultIter> {
+    let match_under_bindings = |left, right| {
+        let matched: Vec<Bindings> = if bindings.is_empty() {
+            match_syntax(left, right).collect()
+        } else {
+            match_syntax(left, right).flat_map(|b| b.merge(bindings)).collect()
+        };
+        (!matched.is_empty()).then(|| Box::new(matched.into_iter()) as MatchResultIter)
+    };
+    if let Some(matched) = match_under_bindings(left, right) {
+        return Some(matched);
+    }
+    if CONVERTING.with(Cell::get)
+        || (!matches!(left, Atom::Expression(_) | Atom::Variable(_))
+            && !matches!(right, Atom::Expression(_) | Atom::Variable(_))) {
+        return None;
+    }
+    let left_normal = reduce_type(space, &apply_bindings_to_atom_move(left.clone(), bindings));
+    let right_normal = reduce_type(space, &apply_bindings_to_atom_move(right.clone(), bindings));
+    if *left == left_normal && *right == right_normal {
+        None
+    } else {
+        match_under_bindings(&left_normal, &right_normal)
+    }
+}
+
+/// Evaluate each largest part of the type which has no variables. A part with
+/// variables is left as written, because its value depends on what the
+/// variables become. A part also stays as written when its evaluation gives
+/// no answer, several answers, an error, or runs out of fuel; its own parts
+/// are then reduced in the same way.
+fn reduce_type(space: &DynSpace, typ: &Atom) -> Atom {
+    if !matches!(typ, Atom::Expression(expr) if !expr.children().is_empty())
+        || CONVERTING.with(|state| state.replace(true)) {
+        return typ.clone();
+    }
+    let _scope = ConversionScope;
+    reduce_type_parts(space, typ)
+}
+
+fn reduce_type_parts(space: &DynSpace, typ: &Atom) -> Atom {
+    let Atom::Expression(expr) = typ else {
+        return typ.clone();
+    };
+    if expr.children().is_empty() {
+        return typ.clone();
+    }
+    if !typ.iter().any(|atom| matches!(atom, Atom::Variable(_))) {
+        let evaluate = Atom::expr([METTA_SYMBOL, typ.clone(), ATOM_TYPE_UNDEFINED, Atom::gnd(space.clone())]);
+        let answers = super::interpreter::interpret_conversion(space.clone(), &evaluate, CONVERSION_STEPS);
+        if let Some([answer]) = answers.as_deref() {
+            if *answer != EMPTY_SYMBOL && !atom_is_error(answer) {
+                return answer.clone();
+            }
+        }
+    }
+    Atom::expr(expr.children().iter().map(|child| reduce_type_parts(space, child)).collect::<Vec<_>>())
+}
+
 fn replace_undefined_types(atom: &Atom) -> Atom {
     // Unresolved variables remain ordinary variables in inferred types and
     // diagnostics. Replacing them by independent %Undefined% occurrences
@@ -918,7 +1000,9 @@ pub fn try_check_type(space: &DynSpace, atom: &Atom, typ: &Atom) -> Result<bool,
     if check_meta_type(atom, typ) { return Ok(true); }
     for actual in iter_atom_types(space, atom) {
         if actual.is_search_limit() { return Err(actual.into_error_unchecked()); }
-        if actual.is_valid() && match_reducted_types(&make_variables_unique(actual.into_atom()), typ).next().is_some() {
+        if actual.is_valid() && match_types_with_conversion(
+            space, &make_variables_unique(actual.into_atom()), typ, &Bindings::new(), match_reducted_types
+        ).is_some() {
             return Ok(true);
         }
     }
@@ -1064,6 +1148,47 @@ mod tests {
         assert!(check_type(&space, &i_like_music, &sym!("Statement")));
 
         assert!(check_type(&space, &expr!("do" "you" "like" "music"), &sym!("Quest")));
+    }
+
+    #[test]
+    fn computed_types_match_in_applications_and_casts() {
+        let space = metta_space("
+            (= (succ $n) (+ 1 $n))
+            (: two (Vec (succ 1)))
+            (: want-two (-> (Vec 2) Accepted))
+        ");
+        assert!(check_type(&space, &atom("two"), &atom("(Vec 2)")));
+        assert!(check_type(&space, &atom("(want-two two)"), &atom("Accepted")));
+        assert!(!check_type(&space, &atom("two"), &atom("(Vec 3)")));
+    }
+
+    #[test]
+    fn conversion_leaves_parts_with_variables_and_requires_one_normal_form() {
+        let space = metta_space("
+            (= (OnlyTrue True) Nat)
+            (= (Any $x) Nat)
+            (= (Choice) Nat)
+            (= (Choice) Bool)
+            (: zero Nat)
+            (: specialized (-> (OnlyTrue $n) Accepted))
+            (: uniform (-> (Any $n) Accepted))
+            (: ambiguous (-> (Choice) Accepted))
+        ");
+        assert!(!validate_atom(&space, &atom("(specialized zero)")));
+        // `(Any $n)` has no value before `$n` is known.
+        assert!(!validate_atom(&space, &atom("(uniform zero)")));
+        assert!(!validate_atom(&space, &atom("(ambiguous zero)")));
+    }
+
+    #[test]
+    fn conversion_keeps_types_with_invalid_arithmetic_or_unfinished_evaluation() {
+        let space = metta_space("(= (Loop) (Loop))");
+        let wide_result = atom("(Vec (/ -9223372036854775808 -1))");
+        assert_eq!(reduce_type(&space, &wide_result), atom("(Vec 9223372036854775808)"));
+        let divide_by_zero = atom("(Vec (% 1 0))");
+        assert_eq!(reduce_type(&space, &divide_by_zero), divide_by_zero);
+        let cycle = atom("(Loop)");
+        assert_eq!(reduce_type(&space, &cycle), cycle);
     }
 
     #[test]
