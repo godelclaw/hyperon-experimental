@@ -1,6 +1,6 @@
 # Dependent types in MeTTa: examples
 
-These programs use the dependent type checker of [PR #1148](https://github.com/trueagi-io/hyperon-experimental/pull/1148). Each one stands alone and labels its answers, so its output reads without the source. Each also runs unchanged on [CeTTa](https://github.com/godelclaw/CeTTa/tree/642890b38a0eb75ee2c504ef5d90adec07b59650) with `cetta --lang he --profile he-dtt FILE`.
+These programs use the dependent type checker of [PR #1148](https://github.com/trueagi-io/hyperon-experimental/pull/1148). Each one stands alone and labels its answers, so its output reads without the source. Each also runs unchanged on [CeTTa](https://github.com/godelclaw/CeTTa/tree/509520a363dcdcaf63f46201d3f5fec6e16f4998) with `cetta --lang he --profile he-dtt FILE`.
 
 From a checkout of this branch, after the [Rust build prerequisites](../../README.md):
 
