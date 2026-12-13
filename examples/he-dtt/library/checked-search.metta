@@ -6,8 +6,8 @@
 ; distinct and free. The labelled mistakes are deliberately proposed
 ; directly to the checker.
 ;
-; Adapted from Nil Geisweiller's curried syn, used under the MIT license
-; reproduced below. Keep its recursive step. The leaves also instantiate
+; Adapted from Nil Geisweiller's curried syn, used under the MIT license,
+; the same license as this repository (see LICENSE). Keep its recursive step. The leaves also instantiate
 ; HE dependent binders so each curried function expects the right proof.
 ; https://github.com/trueagi-io/chaining/blob/45de84d76dcde57986a97c258b1a21104516aec9/dtl/backward/curried.metta
 ;
@@ -179,25 +179,3 @@
    (let $result (closed One-is-natural $goal)
      (let $_ (add-atom &self (: nat-one $goal)) $result)))
 !(closed Two-is-natural (Natural (Succ (Succ Null))))
-
-; MIT License
-;
-; Copyright (c) 2021 SingularityNET Foundation
-;
-; Permission is hereby granted, free of charge, to any person obtaining a copy
-; of this software and associated documentation files (the "Software"), to deal
-; in the Software without restriction, including without limitation the rights
-; to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-; copies of the Software, and to permit persons to whom the Software is
-; furnished to do so, subject to the following conditions:
-;
-; The above copyright notice and this permission notice shall be included in all
-; copies or substantial portions of the Software.
-;
-; THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-; IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-; FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-; AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-; LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-; OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-; SOFTWARE.
