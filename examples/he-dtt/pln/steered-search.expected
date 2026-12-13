@@ -1,0 +1,6 @@
+(check-after (intermediate 4) (complete 12) (built 16) (checks 12) (certified 2))
+(check-during (intermediate 4) (complete 3) (built 7) (checks 7) (certified 2))
+(final-link last-a ((via (Proposed (deduction start north hub to-north via-north holds)) (certified (STV 0.75 0.6)))))
+(final-link last-b ((via (Proposed (deduction start north hub to-north via-north holds)) (certified (STV 0.78125 0.8)))))
+(final-link last-c ())
+[same-certified-proofs]
