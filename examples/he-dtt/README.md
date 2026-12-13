@@ -13,6 +13,7 @@ cargo run --release --bin metta-repl -- examples/he-dtt/power-set.metta
 - **[PLN with certified truth values](pln/README.md).** PLN rules from trueagi-io/chaining, made dependently typed.
   - *Does the cow see the rabbit?* A small chainer finds a two-step proof. The type checker certifies its truth value, (0.975859, 0.99), and rejects the same proof claimed with certainty.
   - *Can a deduction use premises that contradict each other?* Consistency is a premise the type checker computes. The consistent chain is accepted with the truth value the chaining repository's own test expects; an impossible one has no type.
+  - *Can type checking prevent wasted proof search?* Checking each deduction as the search builds it finds the same two proofs after building 7 candidates instead of 16.
 - **[A theorem library, every proof checked](library/README.md).** *Can search use a theorem before it has earned it?* Nil Geisweiller's curried chainer proves 12 set-theory statements, each from earlier lemmas only. The type checker certifies every proof and rejects 8 planted mistakes.
 
 ## Three small examples

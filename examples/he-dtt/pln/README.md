@@ -58,4 +58,15 @@ Only `(IsTrue True)` has evidence, so a deduction from inconsistent premises has
 
 Without dependent types, both chains are rejected alike. With them, exactly the consistent one is accepted.
 
+## Can type checking prevent wasted proof search?
+
+[steered-search.metta](steered-search.metta) asks the type checker at different times during the same search. Four paths lead from Start through North, South, East or West to Hub, and three final links lead from Hub to Goal. Only the North path's first link is possible, given the strengths it joins, and two of the three final links are. The search uses the deduction rule above in both runs:
+
+| Strategy | Candidates built | Type checks | Certified proofs |
+|---|---:|---:|---:|
+| check each complete proof | 16 | 12 | 2 |
+| check each deduction as it is built | 7 | 7 | 2 |
+
+Both certify the same two proofs, with truth values (0.75, 0.6) and (0.78125, 0.8). When every link is possible, checking during the search costs a little more (16 checks against 12): the gain comes from dropping an impossible prefix before it multiplies.
+
 These examples trust the declared facts and rules and the type checker. They check that a conclusion and its truth value follow from those; they cannot check whether an observation is true. HE does not check termination or coverage.
