@@ -1,0 +1,4 @@
+[(p-implies-r (Proposed (deduction p-holds q-holds r-holds p-implies-q q-implies-r holds)) accepted (certified (≞ (→ P R) (STV 0.8 0.1))))]
+[(x-implies-z (Proposed (deduction x-holds y-holds z-holds x-implies-y y-implies-z holds)) rejected)]
+[(p-q-r-consistent True)]
+[(x-y-z-consistent False)]

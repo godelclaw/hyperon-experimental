@@ -1,0 +1,6 @@
+[(cow-sees-rabbit (modus-ponens (modus-ponens cow-is-big (big-animals-chase-dog cow)) cow-chasing-dog-sees-rabbit) (certified (≞ (see cow rabbit) (STV 0.975859 0.99))))]
+[(rabbit-chases-dog (modus-ponens rabbit-is-big (big-animals-chase-dog rabbit)) (certified (≞ (chase rabbit dog) (STV 0.9821 0.99)))), (rabbit-chases-dog rabbit-chases-dog (certified (≞ (chase rabbit dog) (STV 0.99 0.99))))]
+[(proof-with-its-certified-truth-value accepted)]
+[(rule-for-the-wrong-animal rejected)]
+[(overclaimed-truth-value rejected)]
+[(premise-about-the-wrong-animal rejected)]
