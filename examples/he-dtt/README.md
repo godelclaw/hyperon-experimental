@@ -1,66 +1,104 @@
-# Three examples of dependent types in MeTTa
+# Dependent types in MeTTa: three small examples
 
-Each program stands alone. To try one in the Rust REPL, open its source, click **Copy raw file** and paste it into a fresh `metta-repl` session built from this branch. To share the exact revision of a file, open it on GitHub and press `y`.
+These programs use the dependent type checker of [PR #1148](https://github.com/trueagi-io/hyperon-experimental/pull/1148). Each one stands alone and labels its answers, so its output reads without the source. Each also runs unchanged on [CeTTa](https://github.com/godelclaw/CeTTa/tree/642890b38a0eb75ee2c504ef5d90adec07b59650) with `cetta --lang he --profile he-dtt FILE`.
 
-| Program | Try changing | Expected output |
-|---|---|---|
-| [A proof about the wrong set](power-set.metta) | Keep the goal about A and give evidence about B. | [Proof checks](power-set.expected) |
-| [Three runners, two times](vectors.metta) | Remove a time or drop a runner from the implementation of append. | [Vector checks](vectors.expected) |
-| [A layout chooses the types](format.metta) | Swap the name and the time, then quote the number. | [Format checks](format.expected) |
-
-## Run from the repository root
-
-These examples use the dependent type checker from [PR #1148](https://github.com/trueagi-io/hyperon-experimental/pull/1148). For a fresh checkout, follow the [Rust build prerequisites](../../README.md) and select the DTT branch.
-
-```sh
-git clone --branch dtt/dependent-types --single-branch https://github.com/godelclaw/hyperon-experimental.git
-cd hyperon-experimental
-```
+From a checkout of this branch, after the [Rust build prerequisites](../../README.md):
 
 ```sh
 cargo run --release --bin metta-repl -- examples/he-dtt/power-set.metta
-cargo run --release --bin metta-repl -- examples/he-dtt/vectors.metta
-cargo run --release --bin metta-repl -- examples/he-dtt/format.metta
 ```
 
-If you saved one file and already have this branch’s REPL on your path, run it directly, for example `metta-repl power-set.metta`. The same files also run with [CeTTa experimental](https://github.com/godelclaw/CeTTa/tree/642890b38a0eb75ee2c504ef5d90adec07b59650) using `cetta --lang he --profile he-dtt power-set.metta`.
+## 1. Can a proof about one set pass as a proof about every set?
 
-## 1. Which set did you prove it for?
+[power-set.metta](power-set.metta) proves that the empty set belongs to the power set of every set X. It assumes two lemmas:
 
-```metta
-(BadArgType 3 (Subset EmptySet A) (Subset EmptySet B))
-```
+- `power-intro`: if Y is a subset of X, then Y belongs to the power set of X.
+- `empty-subset`: the empty set is a subset of every set.
 
-This is the deliberate error in the last query. A and B are both sets. The third argument has to show that the empty set is a subset of **A**. A proof about B cannot do that.
-
-Two nested matches search backwards from the goal and find this proof term.
+A four-line search, which knows neither lemma by name, finds the proof:
 
 ```metta
 (power-intro $x EmptySet (empty-subset $x))
 ```
 
-It has the same structure as the body of [Megalodon’s proof](https://github.com/ai4reason/Megalodon/blob/b3d6959865d4a3b89041425df71b0713052cf7fa/examples/form100/100thms_12.mg#L104-L114) that the empty set belongs to every power set. We use lemmas 44 and 45 from [AI Mathematician’s MeTTa port](https://github.com/yenat/ai-mathematician/blob/6232750992a56f387e23b32914a22ded68f7108a/phase2/bc/lib_0.metta#L73-L78) as assumptions to establish theorem 46.
+This is the term Megalodon's library uses for the same theorem, [`fun X => PowerI X Empty (Subq_Empty X)`](https://github.com/ai4reason/Megalodon/blob/b3d6959865d4a3b89041425df71b0713052cf7fa/examples/form100/100thms_12.mg#L104-L114). The lemmas are 44 and 45 of [AI Mathematician's MeTTa port](https://github.com/yenat/ai-mathematician/blob/6232750992a56f387e23b32914a22ded68f7108a/phase2/bc/lib_0.metta#L73-L78).
 
-Search can quietly bind `$x` to A. The example checks that the parameter is still a variable before asking HE to check the general equation. A proof specialized to A passes at A and fails when offered for every set. This example trusts the two declared lemmas and the type checker. Its proof is nonrecursive. HE does not check termination or coverage in general.
+HE's type checker then judges four proposed proofs:
 
-## 2. A length shared by three vectors
+| Proposed proof | Verdict |
+|---|---|
+| the found proof, for every set X | ✅ accepted |
+| the same proof written for a set A, as a proof about A | ✅ accepted |
+| that proof about A, offered as the proof for every X | ❌ rejected |
+| a proof about A that uses evidence about a different set B | ❌ rejected |
+
+```
+[(found-proof (power-intro $x EmptySet (empty-subset $x)))]
+[(proof-for-every-X accepted)]
+[(proof-for-A accepted)]
+[(proof-about-A-offered-for-every-X rejected)]
+[(evidence-about-B-in-a-proof-about-A rejected)]
+[(Error (power-intro A EmptySet (empty-subset B)) (BadArgType 3 (Subset EmptySet A) (Subset EmptySet B)))]
+```
+
+The last line is HE's own error for the fourth attempt: argument 3 has to prove that the empty set is a subset of A, but it proves that it is a subset of B.
+
+The search could be wrong; the type checker would catch it. What is trusted here is the type checker and the two assumed lemmas. The proof is not recursive, and HE does not check termination or coverage in general.
+
+## 2. Three runners, two times: can a runner silently disappear?
+
+[vectors.metta](vectors.metta) gives each vector its length in its type. `append` promises that the length of its result is the sum of the lengths, and `results` pairs names with times only when there are as many of each:
 
 ```metta
+(: append (-> (Vec $a $n) (Vec $a $m) (Vec $a (plus $n $m))))
 (: results (-> (Vec String $n) (Vec Number $n) (Vec Time $n)))
 ```
 
-The same `$n` appears in all three types. Appending two names and one more computes a length of three. Pairing them with two times fails. The last query checks a proposed definition of append that loses the first element. HE catches the mistake in the definition itself.
+| Program | Verdict |
+|---|---|
+| append two names and one more, and pair the three with three times | ✅ three results |
+| the same three names with only two times | ❌ rejected |
+| the first element of a one-element vector | ✅ `"Iris"` |
+| the first element of a vector built from two empty ones | ❌ rejected |
+| a definition of `append` that drops the first element | ❌ rejected: it breaks the promised length |
 
-## 3. One renderer, two argument orders
+```
+[()]
+[(Vec String (S (S (S Z))))]
+[(Cons (Finish "Iris" 11) (Cons (Finish "Jo" 12) (Cons (Finish "Kai" 13) Nil)))]
+[missing-time-rejected]
+["Iris"]
+[empty-head-rejected]
+[dropped-runner-rejected]
+```
+
+The first line is the answer of `pragma!`. The second is the inferred type of the appended names: length three.
+
+## 3. One renderer, two layouts: the layout decides the argument types
+
+[format.metta](format.metta) computes, from a layout, both the text template and the types of the values that fill it:
 
 ```metta
 (: render (-> (: $layout Layout) (Fields $layout) String))
 ```
 
-The first argument determines the second argument’s type. The result card expects `(String Number)` and prints `Iris finished in 11 s`. The stopwatch expects `(Number String)` and prints `11 s - Iris`. Reusing the first payload with the second layout fails even though both have two fields.
+| Program | Verdict |
+|---|---|
+| the result card with a name and a number | ✅ `"Iris finished in 11 s"` |
+| the stopwatch with a number and a name | ✅ `"11 s - Iris"` |
+| the stopwatch with the result card's values, name first | ❌ rejected |
+| the result card without the time | ❌ rejected |
+| the result card with the time written as the string `"11"` | ❌ rejected |
 
-In the vector and format examples, `[()]` acknowledges that automatic checking was enabled. The examples use `case` to label queries for which `get-type` returns no type.
-
-## More examples
-
-The tutorial scripts cover [proofs by induction](../../python/tests/scripts/d6_proofs.metta), [indexed families](../../python/tests/scripts/d7_indexed_families.metta) and [proof search](../../python/tests/scripts/d8_proof_search.metta).
+```
+[()]
+[(String Number)]
+["{} finished in {} s"]
+["Iris finished in 11 s"]
+[(Number String)]
+["{} s - {}"]
+["11 s - Iris"]
+[wrong-order-rejected]
+[missing-time-rejected]
+[quoted-time-rejected]
+```
