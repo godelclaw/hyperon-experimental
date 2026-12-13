@@ -1,4 +1,4 @@
-# Dependent types in MeTTa: three small examples
+# Dependent types in MeTTa: examples
 
 These programs use the dependent type checker of [PR #1148](https://github.com/trueagi-io/hyperon-experimental/pull/1148). Each one stands alone and labels its answers, so its output reads without the source. Each also runs unchanged on [CeTTa](https://github.com/godelclaw/CeTTa/tree/642890b38a0eb75ee2c504ef5d90adec07b59650) with `cetta --lang he --profile he-dtt FILE`.
 
@@ -8,7 +8,16 @@ From a checkout of this branch, after the [Rust build prerequisites](../../READM
 cargo run --release --bin metta-repl -- examples/he-dtt/power-set.metta
 ```
 
-## 1. Can a proof about one set pass as a proof about every set?
+## Reasoning the type checker certifies
+
+- **[PLN with certified truth values](pln/README.md).** PLN rules from trueagi-io/chaining, made dependently typed.
+  - *Does the cow see the rabbit?* A small chainer finds a two-step proof. The type checker certifies its truth value, (0.975859, 0.99), and rejects the same proof claimed with certainty.
+  - *Can a deduction use premises that contradict each other?* Consistency is a premise the type checker computes. The consistent chain is accepted with the truth value the chaining repository's own test expects; an impossible one has no type.
+- **[A theorem library, every proof checked](library/README.md).** *Can search use a theorem before it has earned it?* Nil Geisweiller's curried chainer proves 12 set-theory statements, each from earlier lemmas only. The type checker certifies every proof and rejects 8 planted mistakes.
+
+## Three small examples
+
+### 1. Can a proof about one set pass as a proof about every set?
 
 [power-set.metta](power-set.metta) proves that the empty set belongs to the power set of every set X. It assumes two lemmas:
 
@@ -45,7 +54,7 @@ The last line is HE's own error for the fourth attempt: argument 3 has to prove 
 
 The search could be wrong; the type checker would catch it. What is trusted here is the type checker and the two assumed lemmas. The proof is not recursive, and HE does not check termination or coverage in general.
 
-## 2. Three runners, two times: can a runner silently disappear?
+### 2. Three runners, two times: can a runner silently disappear?
 
 [vectors.metta](vectors.metta) gives each vector its length in its type. `append` promises that the length of its result is the sum of the lengths, and `results` pairs names with times only when there are as many of each:
 
@@ -74,7 +83,7 @@ The search could be wrong; the type checker would catch it. What is trusted here
 
 The first line is the answer of `pragma!`. The second is the inferred type of the appended names: length three.
 
-## 3. One renderer, two layouts: the layout decides the argument types
+### 3. One renderer, two layouts: the layout decides the argument types
 
 [format.metta](format.metta) computes, from a layout, both the text template and the types of the values that fill it:
 
