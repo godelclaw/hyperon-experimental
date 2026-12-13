@@ -1,0 +1,7 @@
+[()]
+[(Vec String (S (S (S Z))))]
+[(Cons (Finish "Iris" 11) (Cons (Finish "Jo" 12) (Cons (Finish "Kai" 13) Nil)))]
+[missing-time-rejected]
+["Iris"]
+[empty-head-rejected]
+[dropped-runner-rejected]

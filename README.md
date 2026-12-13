@@ -10,6 +10,10 @@ different types of inference, etc. What we have landed on is an "Atomese 2" lang
 In order to get familiar with MeTTa one can visit [MeTTa website](https://metta-lang.dev)
 and watch video with different [MeTTa examples explained](https://singularitynet.zoom.us/rec/share/VqHmU37XtbS7VnKY474tkTvvTglsgOIfsI-21MXWxVm_in7U3tGPcfjjiE0P_15R.yUwPdCzEONSUx1EL?startTime=1650636238000).
 The examples of MeTTa programs can be found in [./python/tests/scripts](./python/tests/scripts) directory.
+
+Try [three dependent type examples](examples/he-dtt/) on this branch to check a proof,
+match vectors by length and compute argument types from a format.
+
 Please look at the [Python unit tests](./python/tests) to understand how one can use MeTTa from Python.
 More complex usage scenarios are located at [MeTTa examples repo](https://github.com/trueagi-io/metta-examples).
 A lot of different materials can be found on [OpenCog wiki server](https://wiki.opencog.org/w/Hyperon).

@@ -1,0 +1,4 @@
+[(Proof (power-intro $x EmptySet (empty-subset $x)) (Proves (In EmptySet (Power $x))) (For-all accepted))]
+[(Proof (power-intro A EmptySet (empty-subset A)) (At-A accepted) (For-all rejected))]
+[(Search-fixed-X specialized)]
+[((Error (power-intro A EmptySet (empty-subset B)) (BadArgType 3 (Subset EmptySet A) (Subset EmptySet B))))]
